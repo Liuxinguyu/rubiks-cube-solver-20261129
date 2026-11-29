@@ -116,6 +116,26 @@ function isSolved(c) {
   for (let i = 0; i < 12; i++) if (c.ep[i] !== i || c.eo[i] !== 0) return false;
   return true;
 }
+// A cube state is reachable by face turns iff the corner twist sums to a
+// multiple of 3, the edge flip sums to an even number, and the corner and
+// edge permutations have the same parity.
+function cubeParity(p) {
+  const seen = new Array(p.length).fill(false);
+  let cycles = 0;
+  for (let i = 0; i < p.length; i++) {
+    if (seen[i]) continue;
+    cycles++;
+    let j = i;
+    while (!seen[j]) { seen[j] = true; j = p[j]; }
+  }
+  return (p.length - cycles) % 2;
+}
+function isValidCube(c) {
+  let tw = 0, fl = 0;
+  for (let i = 0; i < 8; i++) tw += c.co[i];
+  for (let i = 0; i < 12; i++) fl += c.eo[i];
+  return tw % 3 === 0 && fl % 2 === 0 && cubeParity(c.cp) === cubeParity(c.ep);
+}
 function invertCube(c) {
   const inv = solvedCube();
   for (let i = 0; i < 8; i++) {
@@ -137,6 +157,106 @@ function invertPath(path) {
   const out = new Array(path.length);
   for (let i = 0; i < path.length; i++) out[path.length - 1 - i] = invertMove(path[i]);
   return out;
+}
+
+// Whole-cube rotations, for the three-axis search (experiment A). A rotation
+// is a 3x3 map over the coordinate axes. Each facelet sits at a physical
+// position with an outward normal, derived from the facelet tables above:
+// U: x=col-1, y=+1, z=1-row; R: x=+1, y=1-row, z=col-1; F: x=col-1,
+// y=1-row, z=-1; D: x=col-1, y=-1, z=row-1; L: x=-1, y=1-row, z=1-col;
+// B: x=1-col, y=1-row, z=+1. (Checked against the corner/edge tables:
+// UBR is U3/B1/R3, DFR is D3/F9/R7.) Rotating the cube permutes the 54
+// facelets; the permutation and the face map are computed from the matrices,
+// not hand-listed.
+//
+// A bare rotation of the STATE is the wrong tool here: a rotation is not a
+// face turn, so the rotated state leaves the cube group (its corner/edge
+// parities disagree) and no face-turn sequence can solve it. The right tool
+// is CONJUGATION: to use another axis as the phase-1 axis, solve
+// C† = R·C·R⁻¹ (R maps the U/D axis onto the target axis) with the usual
+// U/D solver, then conjugate the solution back (each move's face through
+// R⁻¹). Conjugation stays inside the cube group because R normalises it:
+// R·(face turn)·R⁻¹ is the face turn of the image face.
+const FACELET_POS = [];
+const FACELET_NORM = [];
+const FACE_NORM = [[0, 1, 0], [1, 0, 0], [0, 0, -1], [0, -1, 0], [-1, 0, 0], [0, 0, 1]];
+for (let f = 0; f < 6; f++) {
+  for (let r = 0; r < 3; r++) {
+    for (let c = 0; c < 3; c++) {
+      let p;
+      if (f === 0) p = [c - 1, 1, 1 - r];
+      else if (f === 1) p = [1, 1 - r, c - 1];
+      else if (f === 2) p = [c - 1, 1 - r, -1];
+      else if (f === 3) p = [c - 1, -1, r - 1];
+      else if (f === 4) p = [-1, 1 - r, 1 - c];
+      else p = [1 - c, 1 - r, 1];
+      FACELET_POS.push(p);
+      FACELET_NORM.push(FACE_NORM[f]);
+    }
+  }
+}
+function buildRotation(rot) {
+  const key = (p, n) => p[0] + ',' + p[1] + ',' + p[2] + '|' + n[0] + ',' + n[1] + ',' + n[2];
+  const index = new Map();
+  for (let j = 0; j < 54; j++) index.set(key(FACELET_POS[j], FACELET_NORM[j]), j);
+  const destOf = new Array(54);
+  for (let i = 0; i < 54; i++) {
+    const d = index.get(key(rot(FACELET_POS[i]), rot(FACELET_NORM[i])));
+    if (d === undefined) throw new Error('rotation does not map facelet ' + i);
+    destOf[i] = d;
+  }
+  // faceImage[f] = the face that face f's normal rotates to; invFace is its
+  // inverse, used to map a solution found on the rotated cube back: a move
+  // on face f in the rotated frame is the move on face R^-1(f) originally.
+  const faceImage = new Array(6);
+  for (let f = 0; f < 6; f++) {
+    const rn = rot(FACE_NORM[f]);
+    faceImage[f] = FACE_NORM.findIndex((n) => n[0] === rn[0] && n[1] === rn[1] && n[2] === rn[2]);
+  }
+  const invFace = new Array(6);
+  for (let f = 0; f < 6; f++) invFace[faceImage[f]] = f;
+  return { destOf, invFace, faceImage };
+}
+// The three axes: identity (U/D stays the special axis), a quarter turn
+// about z taking R to U, and a quarter turn about x taking F to U.
+const ROTATIONS = [
+  buildRotation(([x, y, z]) => [x, y, z]),
+  buildRotation(([x, y, z]) => [-y, x, z]),
+  buildRotation(([x, y, z]) => [x, -z, y]),
+];
+function rotateCube(cube, rot) {
+  const s = toFacelet(cube);
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[rot.destOf[i]] = s[i];
+  return fromFacelet(out.join(''));
+}
+function mapPathBack(path, invFace) {
+  return path.map((m) => invFace[(m / 3) | 0] * 3 + (m % 3));
+}
+
+// Compose two cubie arrangements: "a after b", the same convention as
+// applyMoveToArrays (a move applied to a state).
+function composeStates(a, b) {
+  const cp = new Array(8), co = new Array(8), ep = new Array(12), eo = new Array(12);
+  for (let to = 0; to < 8; to++) { cp[to] = b.cp[a.cp[to]]; co[to] = (b.co[a.cp[to]] + a.co[to]) % 3; }
+  for (let to = 0; to < 12; to++) { ep[to] = b.ep[a.ep[to]]; eo[to] = (b.eo[a.ep[to]] + a.eo[to]) % 2; }
+  return { cp, co, ep, eo };
+}
+// Each rotation as a cubie permutation, read off the rotated solved cube.
+// (Not a reachable cube state on its own — only the piece permutation of
+// the rotation, used to conjugate states into another axis frame.)
+const ROT_CUBIE = ROTATIONS.map((rot) => rotateCube(solvedCube(), rot));
+const ROT_CUBIE_INV = ROT_CUBIE.map((r) => invertCube(r));
+function conjugateBy(cube, r, rInv) {
+  return composeStates(r, composeStates(cube, rInv));
+}
+function conjugateCube(cube, ax) {
+  if (ax === 0) return cube;
+  return conjugateBy(cube, ROT_CUBIE[ax], ROT_CUBIE_INV[ax]);
+}
+function unconjugateCube(cube, ax) {
+  if (ax === 0) return cube;
+  return conjugateBy(cube, ROT_CUBIE_INV[ax], ROT_CUBIE[ax]);
 }
 
 // Parse a 54-letter facelet string into cubie form.
@@ -511,42 +631,134 @@ function phase2Find(cube, maxDepth, mt, pt, ctx) {
 // bound: once a total of length L is known, a phase-1 path of length d1
 // only gets a phase-2 search up to L-1-d1 moves. Returns the best path
 // found for this attempt, or null.
+// Experiment B (candidate pool). POOL_MODE 0 = v1 rule: phase 1 keeps the
+// first 10 paths it collects, phase 2 tries them in (d1 + h2) order.
+// POOL_MODE 1 = new rule: phase 1 collects up to 30 paths; the pool is
+// deduplicated by entry state (phase 2 depends only on the entry state —
+// phase2Find starts with lastFace = -1, so it never uses the boundary
+// move — hence the shorter prefix dominates and is kept); then fixed slots
+// are reserved per phase-1 length (at most 3 per d1 value) so the pool
+// stays diverse in d1 instead of being crowded by one length, and the
+// remaining slots fill in (d1 + h2) order. Same 10 phase-2 tries and same
+// node budget as the old rule.
+const POOL_MODE = 0;
+
+function midKey(c) {
+  return c.co.join(',') + '|' + c.cp.join(',') + '|' + c.eo.join(',') + '|' + c.ep.join(',');
+}
+
+// Experiment C (phase-2 budget). C_MODE 0 = v1: tight pass (h2+3) over
+// all candidates, then the loose target-based pass only if nothing was
+// found; no per-candidate cap. C_MODE 1 = per-candidate node cap only
+// (each phase2Find call is capped at C_CAP nodes so one candidate cannot
+// eat the whole remaining budget). C_MODE 2 = deep pass only: after the
+// tight pass finds a best L, the top C_DEEP_K candidates that can still
+// improve (d1 + h2 + 4 < L) are retried at depth h2+4. C_MODE 3 = both.
+// The deep pass only adds solutions whose phase-2 depth is exactly
+// h2+4 (the tight pass already covers up to h2+3), so it is expected to
+// be a small, targeted gain; the cap is expected to matter most in the
+// wide-beam second pass.
+const C_MODE = 2;
+const C_CAP = 100000;
+const C_DEEP_K = 3;
+
+function phase2Capped(mid, limit2, mt, pt, ctx, cap) {
+  if (!cap) return phase2Find(mid, limit2, mt, pt, ctx);
+  const saved = ctx.limit;
+  ctx.limit = Math.min(ctx.limit, ctx.nodes + cap);
+  const r = phase2Find(mid, limit2, mt, pt, ctx);
+  ctx.limit = saved;
+  return r;
+}
+
 function searchAttempt(att, mt, pt, ctx, bestLen, target, beamWidth) {
   let best = null;
-  const paths = phase1Find(att, 12, mt, pt, ctx, 10, beamWidth);
-  const scored = paths.map((p1) => {
+  const cap = (C_MODE === 1 || C_MODE === 3) ? C_CAP : 0;
+  const paths = phase1Find(att, 12, mt, pt, ctx, POOL_MODE ? 30 : 10, beamWidth);
+  const scored = paths.map((p1, idx) => {
     const mid = cloneCube(att);
     applyPath(mid, p1);
     const h2 = Math.max(pt.cornP[cornPermCoord(mid.cp)], pt.edgeP[edge8Coord(mid.ep)],
       pt.slicePermP[slicePermCoord(mid.ep)]);
-    return { p1, mid, h2, total: p1.length + h2 };
+    return { p1, mid, h2, total: p1.length + h2, idx };
   });
-  scored.sort((a, b) => (a.total - b.total) || (a.p1.length - b.p1.length));
+  let pool;
+  if (POOL_MODE) {
+    const byState = new Map();
+    for (const s of scored) {
+      const k = midKey(s.mid);
+      const prev = byState.get(k);
+      if (!prev || s.p1.length < prev.p1.length) byState.set(k, s);
+    }
+    const uniq = Array.from(byState.values());
+    uniq.sort((a, b) => (a.total - b.total) || (a.p1.length - b.p1.length));
+    const perD1 = new Map();
+    const sel = [];
+    for (const s of uniq) {
+      const d1 = s.p1.length;
+      const n = perD1.get(d1) || 0;
+      if (n < 3) { sel.push(s); perD1.set(d1, n + 1); }
+      if (sel.length >= 10) break;
+    }
+    if (sel.length < 10) {
+      const inSel = new Set(sel);
+      for (const s of uniq) {
+        if (sel.length >= 10) break;
+        if (!inSel.has(s)) sel.push(s);
+      }
+    }
+    sel.sort((a, b) => (a.total - b.total) || (a.p1.length - b.p1.length));
+    pool = sel;
+  } else {
+    scored.sort((a, b) => (a.total - b.total) || (a.p1.length - b.p1.length));
+    pool = scored;
+  }
   // Pass 1: a tight phase-2 limit (lower bound + 3) so only near-optimal
   // phase-2 solutions are accepted; this keeps totals short.
-  for (const s of scored) {
+  for (const s of pool) {
     if (ctx.nodes >= ctx.limit) break;
     const curBest = best ? best.length : bestLen;
     let limit2 = (curBest !== null ? curBest - 1 : target) - s.p1.length;
     if (limit2 > s.h2 + 3) limit2 = s.h2 + 3;
     if (limit2 > 18) limit2 = 18;
     if (limit2 < s.h2) continue;
-    const p2 = phase2Find(s.mid, limit2, mt, pt, ctx);
+    const p2 = phase2Capped(s.mid, limit2, mt, pt, ctx, cap);
     if (!p2) continue;
     const total = s.p1.concat(p2);
     if (!best || total.length < best.length) best = total;
     if (best.length <= 15) return best;
   }
+  // Pass 2 (C_MODE 2/3 only): one extra depth level (h2+4) for the few
+  // candidates that can still beat the best. Runs only when pass 1 found
+  // a solution.
+  if (best && (C_MODE === 2 || C_MODE === 3)) {
+    const L = best.length;
+    let tried = 0;
+    for (const s of pool) {
+      if (tried >= C_DEEP_K) break;
+      if (ctx.nodes >= ctx.limit) break;
+      if (s.p1.length + s.h2 + 4 >= L) continue;
+      let limit2 = Math.min(L - 1 - s.p1.length, s.h2 + 4);
+      if (limit2 > 18) limit2 = 18;
+      if (limit2 < s.h2) continue;
+      tried++;
+      const p2 = phase2Capped(s.mid, limit2, mt, pt, ctx, cap);
+      if (!p2) continue;
+      const total = s.p1.concat(p2);
+      if (total.length < best.length) best = total;
+      if (best.length <= 15) return best;
+    }
+  }
   if (best) return best;
-  // Pass 2: the looser target-based limit, so a solution is still found
+  // Pass 3: the looser target-based limit, so a solution is still found
   // when no path admits a near-optimal phase 2.
-  for (const s of scored) {
+  for (const s of pool) {
     if (ctx.nodes >= ctx.limit) break;
     const curBest = best ? best.length : bestLen;
     let limit2 = (curBest !== null ? curBest - 1 : target) - s.p1.length;
     if (limit2 > 18) limit2 = 18;
     if (limit2 < s.h2) continue;
-    const p2 = phase2Find(s.mid, limit2, mt, pt, ctx);
+    const p2 = phase2Capped(s.mid, limit2, mt, pt, ctx, cap);
     if (!p2) continue;
     const total = s.p1.concat(p2);
     if (!best || total.length < best.length) best = total;
@@ -561,28 +773,113 @@ function searchAttempt(att, mt, pt, ctx, bestLen, target, beamWidth) {
 // its 18-move diameter). Returns { moves } or null. The beam width controls
 // how wide the phase-1 search runs; tryInverse skips the inverse attempt
 // (saving the budget for the phase-2 searches on hard cubes).
+// Axis mode (experiment A): 0 = single axis (v1: U/D only, cube + inverse
+// share one node budget, target 20 then 30); 1 = three axes, cube only;
+// 2 = three axes, cube and inverse, interleaved per axis; 3 = three axes,
+// cube and inverse, all cube attempts first. Modes 1-3 share one node
+// budget across all attempts (no per-attempt quotas — a fixed quota can
+// starve the very attempt that would solve a hard cube) in a single
+// target-30 pass; searchAttempt's internal tight pass (h2+3) prefers
+// short solutions and its loose pass is the fallback.
+const AXIS_MODE = 2;
+
 function solveCube(cube, mt, pt, nodeBudget, beamWidth, tryInverse) {
-  const ctx = { nodes: 0, limit: nodeBudget };
+  // Returns { moves, axis } or null; axis is the frame axis that produced
+  // the best solution (0 = U/D, 1 = R/L, 2 = F/B), so the driver's second
+  // pass can concentrate the budget there.
   let best = null;
-  const attempts = tryInverse ? [cube, invertCube(cube)] : [cube];
-  for (let a = 0; a < attempts.length; a++) {
-    const found = searchAttempt(attempts[a], mt, pt, ctx, best ? best.length : null, 20, beamWidth);
-    if (found) {
-      const total = (tryInverse && a === 1) ? invertPath(found) : found;
-      if (!best || total.length < best.length) best = total;
-    }
-    if (best && best.length <= 15) break;
-    if (ctx.nodes >= ctx.limit) break;
-  }
-  if (!best) {
+  let bestAxis = -1;
+  if (AXIS_MODE === 0) {
+    // v1 behaviour, untouched: one shared budget for cube + inverse.
+    const ctx = { nodes: 0, limit: nodeBudget };
+    const attempts = tryInverse ? [cube, invertCube(cube)] : [cube];
     for (let a = 0; a < attempts.length; a++) {
-      const found = searchAttempt(attempts[a], mt, pt, ctx, null, 30, beamWidth);
+      const found = searchAttempt(attempts[a], mt, pt, ctx, best ? best.length : null, 20, beamWidth);
       if (found) {
-        best = (tryInverse && a === 1) ? invertPath(found) : found;
-        break;
+        const total = (tryInverse && a === 1) ? invertPath(found) : found;
+        if (!best || total.length < best.length) { best = total; bestAxis = 0; }
       }
+      if (best && best.length <= 15) break;
       if (ctx.nodes >= ctx.limit) break;
     }
+    if (!best) {
+      for (let a = 0; a < attempts.length; a++) {
+        const found = searchAttempt(attempts[a], mt, pt, ctx, null, 30, beamWidth);
+        if (found) {
+          best = (tryInverse && a === 1) ? invertPath(found) : found;
+          bestAxis = 0;
+          break;
+        }
+        if (ctx.nodes >= ctx.limit) break;
+      }
+    }
+    return best ? { moves: best, axis: bestAxis } : null;
+  }
+  // Modes 1/2/3: the v1 structure extended to more attempts — one shared
+  // node budget, attempts in order, branch and bound against the best so
+  // far. No per-attempt quotas: a fixed quota can starve the very attempt
+  // that would solve a hard cube (i008 is only solved by its inverse
+  // attempt with a large budget), and attempts normally stop on search
+  // exhaustion well inside the budget, so the shared budget reaches the
+  // later axes.
+  //
+  // One target-30 pass over all attempts (not v1's target-20 then
+  // target-30): six attempts times two targets does not fit the budget —
+  // the target-20 pass alone eats it and the target-30 pass never reaches
+  // the inverse attempts, which is exactly how i008 was lost. The tight
+  // pass inside searchAttempt (phase-2 limit = lower bound + 3) already
+  // prefers short solutions; the loose pass up to 30 is only the fallback.
+  //
+  // Mode 2 interleaves cube/inverse per axis; mode 3 runs all three cube
+  // attempts first, then the three inverse attempts, so the branch-and-
+  // bound limit is already tight when the (expensive) inverse attempts
+  // run and no axis starves.
+  const useInv = (AXIS_MODE === 2 || AXIS_MODE === 3) && tryInverse;
+  const list = [];
+  if (AXIS_MODE === 3) {
+    for (let ax = 0; ax < 3; ax++) {
+      const rc = conjugateCube(cube, ax);
+      list.push({ c: rc, invFace: ROTATIONS[ax].invFace, inv: false, ax });
+    }
+    for (let ax = 0; ax < 3; ax++) {
+      const rc = conjugateCube(cube, ax);
+      list.push({ c: invertCube(rc), invFace: ROTATIONS[ax].invFace, inv: true, ax });
+    }
+  } else {
+    for (let ax = 0; ax < 3; ax++) {
+      const rc = conjugateCube(cube, ax);
+      list.push({ c: rc, invFace: ROTATIONS[ax].invFace, inv: false, ax });
+      if (useInv) list.push({ c: invertCube(rc), invFace: ROTATIONS[ax].invFace, inv: true, ax });
+    }
+  }
+  const ctx = { nodes: 0, limit: nodeBudget };
+  for (let i = 0; i < list.length; i++) {
+    if (ctx.nodes >= nodeBudget) break;
+    const found = searchAttempt(list[i].c, mt, pt, ctx, best ? best.length : null, 30, beamWidth);
+    if (found) {
+      let total = list[i].inv ? invertPath(found) : found;
+      total = mapPathBack(total, list[i].invFace);
+      if (!best || total.length < best.length) { best = total; bestAxis = list[i].ax; }
+    }
+    if (best && best.length <= 15) return { moves: best, axis: bestAxis };
+  }
+  return best ? { moves: best, axis: bestAxis } : null;
+}
+
+// One axis, cube only, full budget: the concentrated second pass. The
+// quota split of solveCube can starve a hard cube (no attempt gets enough
+// nodes to find anything); this guarantees the best axis (or the default
+// U/D axis when nothing was found) gets the whole budget, exactly as v1's
+// second pass did.
+function solveCubeAxis(cube, mt, pt, nodeBudget, beamWidth, ax) {
+  const ctx = { nodes: 0, limit: nodeBudget };
+  const att = conjugateCube(cube, ax);
+  let best = null;
+  const found = searchAttempt(att, mt, pt, ctx, null, 20, beamWidth);
+  if (found) best = mapPathBack(found, ROTATIONS[ax].invFace);
+  if (!best) {
+    const found2 = searchAttempt(att, mt, pt, ctx, null, 30, beamWidth);
+    if (found2) best = mapPathBack(found2, ROTATIONS[ax].invFace);
   }
   return best;
 }
@@ -611,12 +908,14 @@ function solveOne(facelet, mt, pt) {
   } catch {
     return null;
   }
-  let best = solveCube(cube, mt, pt, NODES_PER_CUBE, 2000, true);
+  let best = null;
+  const first = solveCube(cube, mt, pt, NODES_PER_CUBE, 2000, true);
+  if (first) best = first.moves;
   if (!best || best.length > 18) {
-    // Second pass for unsolved or long cubes: a much wider phase-1 beam
-    // (hard cubes need it) and a larger budget, cube only so the budget is
-    // not split with the inverse attempt.
-    const second = solveCube(cube, mt, pt, NODES_PER_CUBE * 2, 10000, false);
+    // Second pass for unsolved or long cubes: concentrate the bigger
+    // budget on the axis the first pass found best (or the default U/D
+    // axis when nothing was found), with a much wider phase-1 beam.
+    const second = solveCubeAxis(cube, mt, pt, NODES_PER_CUBE * 2, 10000, first ? first.axis : 0);
     if (second && (!best || second.length < best.length)) best = second;
   }
   if (!best) return null;
@@ -752,11 +1051,44 @@ function selfTest() {
     }
   }
   console.log('move tables agree with cubie moves on scrambled states');
-  const solution = solveCube(scrambled, mt, pt, NODES_PER_CUBE, 2000, true);
+  const solRes = solveCube(scrambled, mt, pt, NODES_PER_CUBE, 2000, true);
+  const solution = solRes ? solRes.moves : null;
   assert(solution !== null, 'scramble is solved');
   const check = cloneCube(scrambled);
   applyPath(check, solution);
   assert(isSolved(check), 'solution replays to solved');
+  // Conjugation into another axis frame: conjugating the state (not
+  // rotating it) keeps the state valid, and a solution found there maps
+  // back through R^-1. Sanity: conjugating a U quarter turn by the
+  // z rotation gives an L quarter turn, and conjugating by the inverse
+  // rotation returns the cube.
+  const uMove = applyMove(solvedCube(), 0);
+  const conjU = conjugateCube(uMove, 1);
+  const lMove = applyMove(solvedCube(), 12);
+  assert(cubesEqual(conjU, lMove), 'conjugating U by the z rotation gives L');
+  for (let ax = 1; ax < 3; ax++) {
+    assert(cubesEqual(composeStates(ROT_CUBIE[ax], ROT_CUBIE_INV[ax]), solvedCube()),
+      'rotation composed with its inverse is solved, axis ' + ax);
+    const cStar = conjugateCube(scrambled, ax);
+    assert(isValidCube(cStar), 'conjugated cube is a valid cube state, axis ' + ax);
+    assert(cubesEqual(unconjugateCube(cStar, ax), scrambled), 'conjugation round-trips, axis ' + ax);
+    // Direct check of the conjugation: conjugating the known solution of
+    // the original cube by R must solve the conjugated cube.
+    const conjSol = solution.map((m) => ROTATIONS[ax].faceImage[(m / 3) | 0] * 3 + (m % 3));
+    const chkC = cloneCube(cStar);
+    applyPath(chkC, conjSol);
+    assert(isSolved(chkC), 'conjugated solution solves the conjugated cube, axis ' + ax);
+    // Validate the mapping through the real driver path: solve the
+    // conjugated cube end to end (first pass + concentrated second pass),
+    // map the answer back, and replay it on the original cube.
+    const rs = solveOne(toFacelet(cStar), mt, pt);
+    assert(rs !== null, 'conjugated scramble is solved, axis ' + ax);
+    const back = mapPathBack(rs, ROTATIONS[ax].invFace);
+    const chk2 = cloneCube(scrambled);
+    applyPath(chk2, back);
+    assert(isSolved(chk2), 'mapped-back solution solves the original cube, axis ' + ax);
+    console.log('axis ' + ax + ' conjugated scramble solved in ' + rs.length + ' moves (mapped back ' + back.length + ')');
+  }
   console.log('scramble solved in ' + solution.length + ' moves: ' + pathText(solution));
   assert(solution.length <= 26, 'scramble solution is short, got ' + solution.length);
   console.log('SELFTEST OK');
