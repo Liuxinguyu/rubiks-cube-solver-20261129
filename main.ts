@@ -699,6 +699,15 @@ function midKey(c) {
   return c.co.join(',') + '|' + c.cp.join(',') + '|' + c.eo.join(',') + '|' + c.ep.join(',');
 }
 
+// v4 shortening pool (round 3, experiment b): every phase-2 candidate
+// searchAttempt tries is recorded here with its frame, so the shortening
+// stage can re-search its phase-2 suffix by iterative deepening and
+// reconstruct the full solution. Cleared at the start of each solveOne;
+// the mode-3 re-solve and the inverse second pass append to it, which is
+// harmless (the pool is consumed by the ID stage before they run).
+const SHORT_POOL = [];
+let SHORT_FRAME = null; // { invFace, inv, ax } — set by the caller before each searchAttempt
+
 // Experiment C (phase-2 budget). C_MODE 0 = v1: tight pass (h2+3) over
 // all candidates, then the loose target-based pass only if nothing was
 // found; no per-candidate cap. C_MODE 1 = per-candidate node cap only
@@ -778,6 +787,7 @@ function searchAttempt(att, mt, pt, ctx, bestLen, target, beamWidth) {
     const p2 = phase2Capped(s.mid, limit2, mt, pt, ctx, cap, (lastM / 3) | 0, lastM % 3);
     if (!p2) continue;
     const total = s.p1.concat(p2);
+    if (SHORT_FRAME) SHORT_POOL.push({ p1: s.p1.slice(), mid: cloneCube(s.mid), h2: s.h2, p2len: p2.length, invFace: SHORT_FRAME.invFace, inv: SHORT_FRAME.inv, ax: SHORT_FRAME.ax });
     if (!best || total.length < best.length) best = total;
     if (best.length <= 15) return best;
   }
@@ -799,6 +809,7 @@ function searchAttempt(att, mt, pt, ctx, bestLen, target, beamWidth) {
       const p2 = phase2Capped(s.mid, limit2, mt, pt, ctx, cap, (lastM2 / 3) | 0, lastM2 % 3);
       if (!p2) continue;
       const total = s.p1.concat(p2);
+      if (SHORT_FRAME) SHORT_POOL.push({ p1: s.p1.slice(), mid: cloneCube(s.mid), h2: s.h2, p2len: p2.length, invFace: SHORT_FRAME.invFace, inv: SHORT_FRAME.inv, ax: SHORT_FRAME.ax });
       if (total.length < best.length) best = total;
       if (best.length <= 15) return best;
     }
@@ -816,6 +827,7 @@ function searchAttempt(att, mt, pt, ctx, bestLen, target, beamWidth) {
     const p2 = phase2Capped(s.mid, limit2, mt, pt, ctx, cap, (lastM3 / 3) | 0, lastM3 % 3);
     if (!p2) continue;
     const total = s.p1.concat(p2);
+    if (SHORT_FRAME) SHORT_POOL.push({ p1: s.p1.slice(), mid: cloneCube(s.mid), h2: s.h2, p2len: p2.length, invFace: SHORT_FRAME.invFace, inv: SHORT_FRAME.inv, ax: SHORT_FRAME.ax });
     if (!best || total.length < best.length) best = total;
     if (best.length <= 15) return best;
   }
@@ -836,7 +848,8 @@ function searchAttempt(att, mt, pt, ctx, bestLen, target, beamWidth) {
 // starve the very attempt that would solve a hard cube) in a single
 // target-30 pass; searchAttempt's internal tight pass (h2+3) prefers
 // short solutions and its loose pass is the fallback.
-const AXIS_MODE = 2; // REVERTED (round 2): mode 3 fails its bar (see NOTES) — median +6,557 < +10k, two groups drop >5k.
+const AXIS_MODE_DEFAULT = 2; // REVERTED (round 2): mode 3 fails its bar (see NOTES) — median +6,557 < +10k, two groups drop >5k.
+let AXIS_MODE = AXIS_MODE_DEFAULT; // let, not const: the v4 shortening stage runs one mode-3 re-solve and restores it.
 
 function solveCube(cube, mt, pt, nodeBudget, beamWidth, tryInverse) {
   // Returns { moves, axis } or null; axis is the frame axis that produced
@@ -849,6 +862,7 @@ function solveCube(cube, mt, pt, nodeBudget, beamWidth, tryInverse) {
     const ctx = { nodes: 0, limit: nodeBudget };
     const attempts = tryInverse ? [cube, invertCube(cube)] : [cube];
     for (let a = 0; a < attempts.length; a++) {
+      SHORT_FRAME = { invFace: null, inv: a === 1, ax: 0 };
       const found = searchAttempt(attempts[a], mt, pt, ctx, best ? best.length : null, 20, beamWidth);
       if (found) {
         const total = (tryInverse && a === 1) ? invertPath(found) : found;
@@ -859,6 +873,7 @@ function solveCube(cube, mt, pt, nodeBudget, beamWidth, tryInverse) {
     }
     if (!best) {
       for (let a = 0; a < attempts.length; a++) {
+        SHORT_FRAME = { invFace: null, inv: a === 1, ax: 0 };
         const found = searchAttempt(attempts[a], mt, pt, ctx, null, 30, beamWidth);
         if (found) {
           best = (tryInverse && a === 1) ? invertPath(found) : found;
@@ -910,6 +925,7 @@ function solveCube(cube, mt, pt, nodeBudget, beamWidth, tryInverse) {
   const ctx = { nodes: 0, limit: nodeBudget };
   for (let i = 0; i < list.length; i++) {
     if (ctx.nodes >= nodeBudget) break;
+    SHORT_FRAME = { invFace: list[i].invFace, inv: list[i].inv, ax: list[i].ax };
     const found = searchAttempt(list[i].c, mt, pt, ctx, best ? best.length : null, 30, beamWidth);
     if (found) {
       let total = list[i].inv ? invertPath(found) : found;
@@ -930,9 +946,11 @@ function solveCubeAxis(cube, mt, pt, nodeBudget, beamWidth, ax) {
   const ctx = { nodes: 0, limit: nodeBudget };
   const att = conjugateCube(cube, ax);
   let best = null;
+  SHORT_FRAME = { invFace: ROTATIONS[ax].invFace, inv: false, ax };
   const found = searchAttempt(att, mt, pt, ctx, null, 20, beamWidth);
   if (found) best = mapPathBack(found, ROTATIONS[ax].invFace);
   if (!best) {
+    SHORT_FRAME = { invFace: ROTATIONS[ax].invFace, inv: false, ax };
     const found2 = searchAttempt(att, mt, pt, ctx, null, 30, beamWidth);
     if (found2) best = mapPathBack(found2, ROTATIONS[ax].invFace);
   }
@@ -965,6 +983,7 @@ function rescueCube(cube, mt, pt) {
   let best = null;
   for (let i = 0; i < list.length; i++) {
     if (ctx.nodes >= ctx.limit) break;
+    SHORT_FRAME = { invFace: list[i].invFace, inv: list[i].inv, ax: list[i].ax };
     const found = searchAttempt(list[i].c, mt, pt, ctx, best ? best.length : null, 30, RESCUE_BEAM);
     if (found) {
       let total = list[i].inv ? invertPath(found) : found;
@@ -997,20 +1016,96 @@ function pathText(moves) {
   return moves && moves.length > 0 ? moves.map((m) => MOVE_NAME[m]).join(' ') : '';
 }
 
-function solveOne(facelet, mt, pt) {
-  let cube;
-  try {
-    cube = fromFacelet(facelet.trim());
-  } catch {
-    return null;
+// ---------------------------------------------------------------------------
+// v4 shortening stage (round 3). Order: (e) skip rule in solveBaseCube,
+// (b) iterative deepening on the frozen pool, (d) inverse second pass,
+// (c) mode-3 full re-solve as last resort. Every stage is decided by
+// deterministic node budgets only — never by wall clock — so two cold
+// starts produce byte-identical output.
+// ---------------------------------------------------------------------------
+
+// (b) Iterative deepening on one entry state: try phase-2 depths h2,
+// h2+1, ... and return the first (shortest) path found. The main search's
+// single DFS returns the FIRST suffix it finds (often 3-5 over the lower
+// bound, and on loose-pass candidates up to 18); iterative deepening
+// finds the true shortest suffix, and on candidates the tight pass
+// skipped it finds suffixes the single DFS missed entirely (it burns its
+// node budget diving deep, while a shallow depth-first search either
+// finds a solution quickly or proves none exists cheaply). Boundary is
+// (-1, 0), exactly as the diagnostic that measured this lever.
+const ID_CAP = 400000; // node cap per depth level
+const ID_MAX_TESTS = 8; // pool candidates tested per cube
+const ID_CUBE_LIMIT = 2000000; // total ID node budget per cube (safety valve)
+function idFind(mid, h2, maxLen, mt, pt, budget) {
+  for (let d = h2; d < maxLen; d++) {
+    const room = budget.limit - budget.used;
+    if (room <= 0) return { path: null, capped: true };
+    const ctx = { nodes: 0, limit: Math.min(ID_CAP, room) };
+    const r = phase2Find(mid, d, mt, pt, ctx, -1, 0);
+    budget.used += ctx.nodes;
+    if (r) return { path: r, capped: false };
+    if (ctx.nodes >= ctx.limit) return { path: null, capped: true };
   }
+  return { path: null, capped: false };
+}
+
+// Reconstruct the full solution for a pool entry with an ID-shortened
+// suffix, mapping it back from the attempt frame exactly as solveCube does.
+function poolSolution(entry, p2) {
+  let full = entry.p1.concat(p2);
+  if (entry.inv) full = invertPath(full);
+  if (entry.invFace !== null && entry.invFace !== undefined) full = mapPathBack(full, entry.invFace);
+  return full;
+}
+
+function shortenByID(cube, best, mt, pt) {
+  // Returns the shortest solution found (normalized), or `best` unchanged.
+  // Only candidates whose lower bound (d1+h2) beats the current best can
+  // help; test at most ID_MAX_TESTS of them, best-first, within the
+  // per-cube ID node budget. Every candidate is replay-verified before it
+  // replaces the best.
+  const seen = new Set();
+  const cands = [];
+  for (const e of SHORT_POOL) {
+    const k = midKey(e.mid);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    cands.push(e);
+  }
+  cands.sort((a, b) => ((a.p1.length + a.h2) - (b.p1.length + b.h2)) || ((a.p1.length + a.p2len) - (b.p1.length + b.p2len)));
+  const budget = { used: 0, limit: ID_CUBE_LIMIT };
+  let cur = best;
+  let tested = 0;
+  for (const e of cands) {
+    if (tested >= ID_MAX_TESTS) break;
+    if (e.p1.length + e.h2 >= cur.length) continue;
+    if (budget.used >= budget.limit) break;
+    tested++;
+    const r = idFind(e.mid, e.h2, e.p2len, mt, pt, budget);
+    if (!r.path) continue;
+    const cand = normalizePath(poolSolution(e, r.path));
+    if (cand.length >= cur.length) continue;
+    const chk = cloneCube(cube);
+    applyPath(chk, cand);
+    if (!isSolved(chk)) continue;
+    cur = cand;
+  }
+  return cur;
+}
+
+// Base solve: first pass + concentrated second pass + rescue. Returns
+// { moves, axis } (raw, unnormalized) or null.
+function solveBaseCube(cube, mt, pt) {
   let best = null;
+  let bestAxis = -1;
   const first = solveCube(cube, mt, pt, NODES_PER_CUBE, 2000, true);
-  if (first) best = first.moves;
-  if (!best || best.length > 18) {
-    // Second pass for unsolved or long cubes: concentrate the bigger
-    // budget on the axis the first pass found best (or the default U/D
-    // axis when nothing was found), with a much wider phase-1 beam.
+  if (first) { best = first.moves; bestAxis = first.axis; }
+  if (!best || best.length > 22) {
+    // (e) Skip rule: a first-pass answer of 22 or fewer skips the
+    // concentrated second pass — it improves short cubes only rarely
+    // (1 cube in 60 tuning cubes: holdout-101 i007, 21 -> 19) while
+    // costing ~60% of the wall. The second pass still runs for unsolved
+    // cubes and for first-pass answers of 23 or more.
     const second = solveCubeAxis(cube, mt, pt, NODES_PER_CUBE * 2, 10000, first ? first.axis : 0);
     if (second && (!best || second.length < best.length)) best = second;
   }
@@ -1021,6 +1116,70 @@ function solveOne(facelet, mt, pt) {
     if (rescued) best = rescued;
   }
   if (!best) return null;
+  return { moves: best, axis: bestAxis };
+}
+
+function solveOne(facelet, mt, pt) {
+  let cube;
+  try {
+    cube = fromFacelet(facelet.trim());
+  } catch {
+    return null;
+  }
+  SHORT_POOL.length = 0;
+  const base = solveBaseCube(cube, mt, pt);
+  if (!base) return null;
+  let best = normalizePath(base.moves);
+  const bestAxis = base.axis;
+  // Shortening stage (round 3). Only long answers enter the queue; the
+  // ID stage takes 23-move cubes too (its cost is small and a 23 -> 22
+  // is still worth ~2.8k per group), while the expensive stages take
+  // 24-move cubes only. (d) runs whenever the cube is still long, except
+  // when (b) already mined substantial slack (improved by 2+): in that
+  // case the pool's slack is spent and the inverse frame has never added
+  // anything in the tuning data. But a 1-move ID improvement does not
+  // block (d): 105 i010 goes ID 25 -> 24 while (d) finds 23, so (d)
+  // still runs then. (c) runs only when (b) found slack (idImproved):
+  // every measured (c) winner had an ID improvement, and (c) is the
+  // most expensive stage, so it only fires where the pool has shown give.
+  let idImproved = false;
+  let idGain = 0;
+  if (best.length >= 23) {
+    // (b) Iterative deepening on the frozen pool (cheap, runs first).
+    const beforeId = best.length;
+    best = shortenByID(cube, best, mt, pt);
+    idGain = beforeId - best.length;
+    idImproved = idGain > 0;
+  }
+  if (best.length >= 24 && (!idImproved || idGain <= 1)) {
+    // (d) Inverse concentrated second pass, same 2x budget as the
+    // forward second pass, on the best axis.
+    const inv = invertCube(cube);
+    const rInv = solveCubeAxis(inv, mt, pt, NODES_PER_CUBE * 2, 10000, bestAxis >= 0 ? bestAxis : 0);
+    if (rInv) {
+      const cand = normalizePath(invertPath(rInv));
+      const chk = cloneCube(cube);
+      applyPath(chk, cand);
+      if (isSolved(chk) && cand.length < best.length) best = cand;
+    }
+  }
+  if (best.length >= 24 && idImproved) {
+    // (c) Mode-3 full re-solve, last resort: its standalone value is
+    // mostly subsumed by (b)+(d), so it only fires when (b) found slack
+    // and the cube is still long. (Measured: mode 3 alone fails its bar
+    // — median +2,620 < +8,000 — so it is a last resort here, not a
+    // main lever.)
+    const saved = AXIS_MODE;
+    AXIS_MODE = 3;
+    const m3 = solveBaseCube(cube, mt, pt);
+    AXIS_MODE = saved;
+    if (m3 && m3.moves.length < best.length) {
+      const cand = normalizePath(m3.moves);
+      const chk = cloneCube(cube);
+      applyPath(chk, cand);
+      if (isSolved(chk)) best = cand;
+    }
+  }
   // Normalize the answer (same-face merge at the phase boundary), then
   // prove it: replay it on the parsed cube. A wrong answer scores nothing
   // and is worse than an empty one, so only keep a verified solve.
