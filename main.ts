@@ -602,6 +602,101 @@ function phase1Find(cube, depthLimit, mt, pt, ctx, maxPaths, beamWidth) {
   return paths;
 }
 
+// ---------------------------------------------------------------------------
+// v5 phase-1 rework (round 4). A2: layered beam with a recoverable frontier.
+// phase1Beam runs the beam search and returns { paths, frontier }: paths are
+// the phase-1 paths found (shortest first), frontier is the unexpanded tier
+// — per depth, the states generated but NOT selected into the beam, best-h
+// first. A resume call (phase1Resume) expands that tier, so the two tiers
+// together cover twice the beam width without re-expanding the first tier.
+// Everything is deterministic (sorted by (h, tw, fl, sl) at every step), so
+// a resume never changes the first tier's output. The v4 phase1Find above
+// is left untouched and is used whenever V5_A2 is off, so the ablation
+// compares the two beam implementations cleanly.
+// ---------------------------------------------------------------------------
+
+const V5_A1 = 1; // per-cube 24-slot pool (round 4, A1); 0 = v4 per-frame pool
+const V5_A2 = 1; // layered beam + frontier resume (round 4, A2); 0 = v4 beam
+const V5_RESUME = 1; // second pass resumes the frontier (1) or fresh wide beam (0)
+const V5_BEAM1 = 2000; // v5 first-pass beam width (768 per the round-4 plan; 2000 = v4 width, for ablation)
+const V5_RR = 0; // round-robin the pooled phase-2 try order across frames (1) or global (d1+h2) sort (0)
+const V5_BEAM_IMPL = 1; // first-pass beam implementation: 1 = phase1Beam (v5), 0 = phase1Find (v4) — ablation only
+const V5_DBG = 0; // debug: log first-pass length per cube to stderr (remove before acceptance)
+const V5_D_GATE = 1; // (d) inv2 gate: 1 = gap-based (run whenever still >=24 after ID), 0 = v4 idGain<=1 gate
+const V5_SECOND_MULT = 2; // second-pass budget multiplier (v4 = 2); 1 = same as first pass, for the wall budget
+const V5_A3 = 0; // probe-first frame ordering (round 4, A3); 0 = fixed order
+
+function beamInitState(cube, pt) {
+  const tw = twistCoord(cube.co);
+  const fl = flipCoord(cube.eo);
+  const sl = sliceCoord(cube.ep);
+  return { tw, fl, sl, path: [], lastFace: -1,
+    h: pt.twistP[tw] + pt.flipP[fl] + pt.sliceP[sl] };
+}
+
+function phase1Beam(startByDepth, depthLimit, mt, pt, ctx, maxPaths, beamWidth) {
+  // startByDepth: Map depth -> states {tw,fl,sl,path,lastFace,h}.
+  // Fresh search: {0: [initial state]}. Resume: the recorded frontier.
+  const paths = [];
+  const frontier = new Map(); // depth -> states beyond the beam, best-h first
+  const carry = new Map(); // depth -> children of the previous depth's beam
+  const depths = Array.from(startByDepth.keys()).sort((a, b) => a - b);
+  const minDepth = depths.length ? depths[0] : 0;
+  for (let depth = minDepth; depth < depthLimit; depth++) {
+    const src = (startByDepth.get(depth) || []).concat(carry.get(depth) || []);
+    if (src.length === 0) break;
+    src.sort((a, b) => (a.h - b.h) || (a.tw - b.tw) || (a.fl - b.fl) || (a.sl - b.sl));
+    const seen = new Set();
+    const cands = [];
+    for (const st of src) {
+      const key = (st.tw * 2048 + st.fl) * 495 + st.sl;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      cands.push(st);
+    }
+    const beam = cands.slice(0, beamWidth);
+    const rest = cands.slice(beamWidth);
+    if (rest.length) frontier.set(depth, rest);
+    if (beam.length === 0) break;
+    const remaining = depthLimit - depth - 1;
+    const next = [];
+    const seenNext = new Set();
+    for (const st of beam) {
+      for (let m = 0; m < 18; m++) {
+        const face = (m / 3) | 0;
+        if (face === st.lastFace) continue;
+        const ntw = mt.twistM[st.tw * 18 + m];
+        const nfl = mt.flipM[st.fl * 18 + m];
+        const nsl = mt.sliceM[st.sl * 18 + m];
+        if (pt.twistP[ntw] > remaining || pt.flipP[nfl] > remaining || pt.sliceP[nsl] > remaining) continue;
+        if (ntw === 0 && nfl === 0 && nsl === SLICE_SOLVED) {
+          paths.push(st.path.concat(m));
+          if (paths.length >= maxPaths) return { paths, frontier };
+          continue;
+        }
+        const key = (ntw * 2048 + nfl) * 495 + nsl;
+        if (seenNext.has(key)) continue;
+        seenNext.add(key);
+        next.push({ tw: ntw, fl: nfl, sl: nsl, path: st.path.concat(m), lastFace: face,
+          h: pt.twistP[ntw] + pt.flipP[nfl] + pt.sliceP[nsl] });
+      }
+      ctx.nodes += 18;
+      if (ctx.nodes >= ctx.limit) return { paths, frontier };
+    }
+    if (next.length === 0) break;
+    carry.set(depth + 1, next);
+  }
+  return { paths, frontier };
+}
+
+// Resume a recorded frontier tier: the beam at each depth is the frontier
+// states themselves (best-h first, up to beamWidth); their children merge
+// with the next depth's frontier states. Returns { paths, frontier } for
+// the next tier (a further resume is possible but the v5 design uses one).
+function phase1Resume(frontier, depthLimit, mt, pt, ctx, maxPaths, beamWidth) {
+  return phase1Beam(frontier, depthLimit, mt, pt, ctx, maxPaths, beamWidth);
+}
+
 // A phase-2 path of at most maxDepth moves from a cube already in the
 // phase-1 subgroup; null when none fits. A single depth-first search that
 // returns the first solution it reaches (the greedy move order tends to
@@ -707,6 +802,13 @@ function midKey(c) {
 // harmless (the pool is consumed by the ID stage before they run).
 const SHORT_POOL = [];
 let SHORT_FRAME = null; // { invFace, inv, ax } — set by the caller before each searchAttempt
+// v5 (round 4): per-frame phase-1 records for the frontier resume.
+// FRAME_P1 maps ax*2+(inv?1:0) -> { paths, frontier } from the first pass.
+// SEARCH_RESUME / SEARCH_RECORD_KEY are set by the v5 first/second pass
+// around a searchAttempt call; they are null in the v4 path.
+const FRAME_P1 = new Map();
+let SEARCH_RESUME = null;
+let SEARCH_RECORD_KEY = null;
 
 // Experiment C (phase-2 budget). C_MODE 0 = v1: tight pass (h2+3) over
 // all candidates, then the loose target-based pass only if nothing was
@@ -732,16 +834,158 @@ function phase2Capped(mid, limit2, mt, pt, ctx, cap, boundaryFace, boundaryPow) 
   return r;
 }
 
-function searchAttempt(att, mt, pt, ctx, bestLen, target, beamWidth) {
+// The entry that produced the current best in the last tryPoolEntries call
+// (set on every best improvement, all three passes). The v5 pooled first
+// pass reads it to learn which frame (axis) produced the winning solution;
+// the v4 path never reads it.
+let LAST_POOL_WINNER = null;
+
+// Map a pooled candidate's full path back through its own frame: invert
+// first (if the attempt was on the inverse cube), then map faces back
+// through R^-1. Length-preserving, so branch-and-bound comparisons are
+// unaffected by whether the mapping has been applied yet.
+function mapPoolEntry(s, total) {
+  let out = total;
+  if (s.inv) out = invertPath(out);
+  if (s.invFace !== null && s.invFace !== undefined) out = mapPathBack(out, s.invFace);
+  return out;
+}
+
+// The three phase-2 passes over a candidate pool, shared by the v4
+// per-frame searchAttempt and the v5 pooled first pass. Entries carry their
+// own frame info ({p1, mid, h2, invFace, inv, ax}). When mapEntries is
+// true the returned path is mapped back through the entry's frame (pooled
+// case); otherwise it is returned in the attempt frame and the caller maps
+// it (v4 case). SHORT_POOL is fed the unmapped (p1, p2) in both cases,
+// exactly as the v4 searchAttempt did: in the v4 case from SHORT_FRAME, in
+// the pooled case from the entry's own frame info.
+// One pooled phase-2 over a list of phase-1 entries (the v4
+// searchAttempt's three passes, refactored to take an explicit entry list
+// so the v5 first pass can try all six frames' candidates in one shared
+// budget). The three passes run over the whole pool in order (tight,
+// deep, loose); the per-frame-group variant was tried and REVERTED —
+// running the loose pass per group burned the budget on the first group's
+// unbounded target-30 search and made holdout-105 worse (541,677 vs
+// 550,179). mapEntries=true means the entries carry their own frame info
+// (v5 case); false means SHORT_FRAME supplies it (v4 case). SHORT_POOL is
+// fed the unmapped (p1, p2) in both cases, exactly as the v4 searchAttempt
+// did: in the v4 case from SHORT_FRAME, in the pooled case from the
+// entry's own frame info.
+function tryPoolEntries(entries, mt, pt, ctx, bestLen, target, mapEntries) {
   let best = null;
   const cap = (C_MODE === 1 || C_MODE === 3) ? C_CAP : 0;
-  const paths = phase1Find(att, 12, mt, pt, ctx, POOL_MODE ? 30 : 10, beamWidth);
+  const pool = entries;
+  function pushShort(s, p2) {
+    if (mapEntries) {
+      SHORT_POOL.push({ p1: s.p1.slice(), mid: cloneCube(s.mid), h2: s.h2, p2len: p2.length,
+        invFace: s.invFace, inv: s.inv, ax: s.ax });
+    } else if (SHORT_FRAME) {
+      SHORT_POOL.push({ p1: s.p1.slice(), mid: cloneCube(s.mid), h2: s.h2, p2len: p2.length,
+        invFace: SHORT_FRAME.invFace, inv: SHORT_FRAME.inv, ax: SHORT_FRAME.ax });
+    }
+  }
+  // Pass 1: a tight phase-2 limit (lower bound + 3) so only near-optimal
+  // phase-2 solutions are accepted; this keeps totals short.
+  for (const s of pool) {
+    if (ctx.nodes >= ctx.limit) break;
+    const curBest = best ? best.length : bestLen;
+    let limit2 = (curBest !== null ? curBest - 1 : target) - s.p1.length;
+    if (limit2 > s.h2 + 3) limit2 = s.h2 + 3;
+    if (limit2 > 18) limit2 = 18;
+    if (limit2 < s.h2) continue;
+    const lastM = s.p1[s.p1.length - 1];
+    const p2 = phase2Capped(s.mid, limit2, mt, pt, ctx, cap, (lastM / 3) | 0, lastM % 3);
+    if (!p2) continue;
+    pushShort(s, p2);
+    let total = s.p1.concat(p2);
+    if (mapEntries) total = mapPoolEntry(s, total);
+    if (!best || total.length < best.length) { best = total; LAST_POOL_WINNER = s; }
+    if (best.length <= 15) return best;
+  }
+  // Pass 2 (C_MODE 2/3 only): one extra depth level (h2+4) for the few
+  // candidates that can still beat the best. Runs only when pass 1 found
+  // a solution.
+  if (best && (C_MODE === 2 || C_MODE === 3)) {
+    const L = best.length;
+    let tried = 0;
+    for (const s of pool) {
+      if (tried >= C_DEEP_K) break;
+      if (ctx.nodes >= ctx.limit) break;
+      if (s.p1.length + s.h2 + 4 >= L) continue;
+      let limit2 = Math.min(L - 1 - s.p1.length, s.h2 + 4);
+      if (limit2 > 18) limit2 = 18;
+      if (limit2 < s.h2) continue;
+      tried++;
+      const lastM2 = s.p1[s.p1.length - 1];
+      const p2 = phase2Capped(s.mid, limit2, mt, pt, ctx, cap, (lastM2 / 3) | 0, lastM2 % 3);
+      if (!p2) continue;
+      pushShort(s, p2);
+      let total = s.p1.concat(p2);
+      if (mapEntries) total = mapPoolEntry(s, total);
+      if (total.length < best.length) { best = total; LAST_POOL_WINNER = s; }
+      if (best.length <= 15) return best;
+    }
+  }
+  if (best) return best;
+  // Pass 3: the looser target-based limit, so a solution is still found
+  // when no path admits a near-optimal phase 2.
+  for (const s of pool) {
+    if (ctx.nodes >= ctx.limit) break;
+    const curBest = best ? best.length : bestLen;
+    let limit2 = (curBest !== null ? curBest - 1 : target) - s.p1.length;
+    if (limit2 > 18) limit2 = 18;
+    if (limit2 < s.h2) continue;
+    const lastM3 = s.p1[s.p1.length - 1];
+    const p2 = phase2Capped(s.mid, limit2, mt, pt, ctx, cap, (lastM3 / 3) | 0, lastM3 % 3);
+    if (!p2) continue;
+    pushShort(s, p2);
+    let total = s.p1.concat(p2);
+    if (mapEntries) total = mapPoolEntry(s, total);
+    if (!best || total.length < best.length) { best = total; LAST_POOL_WINNER = s; }
+    if (best.length <= 15) return best;
+  }
+  return best;
+}
+
+function searchAttempt(att, mt, pt, ctx, bestLen, target, beamWidth) {
+  // Phase-1 collection. V5_A2 uses the layered beam (phase1Beam) and
+  // optionally resumes a recorded frontier (SEARCH_RESUME, set by the v5
+  // second pass) or records this attempt's frontier (SEARCH_RECORD_KEY,
+  // set by the v5 first pass). With V5_A2 off this is the v4 phase1Find.
+  let paths;
+  if (SEARCH_RESUME) {
+    const r = phase1Resume(SEARCH_RESUME.frontier, 12, mt, pt, ctx, 10, beamWidth);
+    const merged = SEARCH_RESUME.paths.concat(r.paths);
+    const byState = new Map();
+    for (const p1 of merged) {
+      const mid = cloneCube(att);
+      applyPath(mid, p1);
+      const k = midKey(mid);
+      const prev = byState.get(k);
+      if (!prev || p1.length < prev.length) byState.set(k, p1);
+    }
+    paths = Array.from(byState.values());
+  } else if (V5_A2) {
+    const init = beamInitState(att, pt);
+    if (init.tw === 0 && init.fl === 0 && init.sl === SLICE_SOLVED) {
+      paths = [[]];
+    } else {
+      const r = phase1Beam(new Map([[0, [init]]]), 12, mt, pt, ctx, POOL_MODE ? 30 : 10, beamWidth);
+      paths = r.paths;
+      if (SEARCH_RECORD_KEY) FRAME_P1.set(SEARCH_RECORD_KEY, { paths: r.paths, frontier: r.frontier });
+    }
+  } else {
+    paths = phase1Find(att, 12, mt, pt, ctx, POOL_MODE ? 30 : 10, beamWidth);
+  }
   const scored = paths.map((p1, idx) => {
     const mid = cloneCube(att);
     applyPath(mid, p1);
     const h2 = Math.max(pt.cornP[cornPermCoord(mid.cp)], pt.edgeP[edge8Coord(mid.ep)],
       pt.slicePermP[slicePermCoord(mid.ep)]);
-    return { p1, mid, h2, total: p1.length + h2, idx };
+    return { p1, mid, h2, total: p1.length + h2, idx,
+      invFace: SHORT_FRAME ? SHORT_FRAME.invFace : undefined,
+      inv: SHORT_FRAME ? SHORT_FRAME.inv : undefined,
+      ax: SHORT_FRAME ? SHORT_FRAME.ax : undefined };
   });
   let pool;
   if (POOL_MODE) {
@@ -774,64 +1018,11 @@ function searchAttempt(att, mt, pt, ctx, bestLen, target, beamWidth) {
     scored.sort((a, b) => (a.total - b.total) || (a.p1.length - b.p1.length));
     pool = scored;
   }
-  // Pass 1: a tight phase-2 limit (lower bound + 3) so only near-optimal
-  // phase-2 solutions are accepted; this keeps totals short.
-  for (const s of pool) {
-    if (ctx.nodes >= ctx.limit) break;
-    const curBest = best ? best.length : bestLen;
-    let limit2 = (curBest !== null ? curBest - 1 : target) - s.p1.length;
-    if (limit2 > s.h2 + 3) limit2 = s.h2 + 3;
-    if (limit2 > 18) limit2 = 18;
-    if (limit2 < s.h2) continue;
-    const lastM = s.p1[s.p1.length - 1];
-    const p2 = phase2Capped(s.mid, limit2, mt, pt, ctx, cap, (lastM / 3) | 0, lastM % 3);
-    if (!p2) continue;
-    const total = s.p1.concat(p2);
-    if (SHORT_FRAME) SHORT_POOL.push({ p1: s.p1.slice(), mid: cloneCube(s.mid), h2: s.h2, p2len: p2.length, invFace: SHORT_FRAME.invFace, inv: SHORT_FRAME.inv, ax: SHORT_FRAME.ax });
-    if (!best || total.length < best.length) best = total;
-    if (best.length <= 15) return best;
-  }
-  // Pass 2 (C_MODE 2/3 only): one extra depth level (h2+4) for the few
-  // candidates that can still beat the best. Runs only when pass 1 found
-  // a solution.
-  if (best && (C_MODE === 2 || C_MODE === 3)) {
-    const L = best.length;
-    let tried = 0;
-    for (const s of pool) {
-      if (tried >= C_DEEP_K) break;
-      if (ctx.nodes >= ctx.limit) break;
-      if (s.p1.length + s.h2 + 4 >= L) continue;
-      let limit2 = Math.min(L - 1 - s.p1.length, s.h2 + 4);
-      if (limit2 > 18) limit2 = 18;
-      if (limit2 < s.h2) continue;
-      tried++;
-      const lastM2 = s.p1[s.p1.length - 1];
-      const p2 = phase2Capped(s.mid, limit2, mt, pt, ctx, cap, (lastM2 / 3) | 0, lastM2 % 3);
-      if (!p2) continue;
-      const total = s.p1.concat(p2);
-      if (SHORT_FRAME) SHORT_POOL.push({ p1: s.p1.slice(), mid: cloneCube(s.mid), h2: s.h2, p2len: p2.length, invFace: SHORT_FRAME.invFace, inv: SHORT_FRAME.inv, ax: SHORT_FRAME.ax });
-      if (total.length < best.length) best = total;
-      if (best.length <= 15) return best;
-    }
-  }
-  if (best) return best;
-  // Pass 3: the looser target-based limit, so a solution is still found
-  // when no path admits a near-optimal phase 2.
-  for (const s of pool) {
-    if (ctx.nodes >= ctx.limit) break;
-    const curBest = best ? best.length : bestLen;
-    let limit2 = (curBest !== null ? curBest - 1 : target) - s.p1.length;
-    if (limit2 > 18) limit2 = 18;
-    if (limit2 < s.h2) continue;
-    const lastM3 = s.p1[s.p1.length - 1];
-    const p2 = phase2Capped(s.mid, limit2, mt, pt, ctx, cap, (lastM3 / 3) | 0, lastM3 % 3);
-    if (!p2) continue;
-    const total = s.p1.concat(p2);
-    if (SHORT_FRAME) SHORT_POOL.push({ p1: s.p1.slice(), mid: cloneCube(s.mid), h2: s.h2, p2len: p2.length, invFace: SHORT_FRAME.invFace, inv: SHORT_FRAME.inv, ax: SHORT_FRAME.ax });
-    if (!best || total.length < best.length) best = total;
-    if (best.length <= 15) return best;
-  }
-  return best;
+  // The three phase-2 passes live in tryPoolEntries (shared with the v5
+  // pooled first pass); this call is byte-identical in behaviour to the
+  // inline passes it replaces (same limits, same order, same SHORT_POOL
+  // records, same early returns).
+  return tryPoolEntries(pool, mt, pt, ctx, bestLen, target, false);
 }
 
 // Solve one cube. Two attempts (the cube itself and its inverse, whose
@@ -863,6 +1054,7 @@ function solveCube(cube, mt, pt, nodeBudget, beamWidth, tryInverse) {
     const attempts = tryInverse ? [cube, invertCube(cube)] : [cube];
     for (let a = 0; a < attempts.length; a++) {
       SHORT_FRAME = { invFace: null, inv: a === 1, ax: 0 };
+      SEARCH_RECORD_KEY = a === 1 ? 1 : 0;
       const found = searchAttempt(attempts[a], mt, pt, ctx, best ? best.length : null, 20, beamWidth);
       if (found) {
         const total = (tryInverse && a === 1) ? invertPath(found) : found;
@@ -874,6 +1066,7 @@ function solveCube(cube, mt, pt, nodeBudget, beamWidth, tryInverse) {
     if (!best) {
       for (let a = 0; a < attempts.length; a++) {
         SHORT_FRAME = { invFace: null, inv: a === 1, ax: 0 };
+        SEARCH_RECORD_KEY = a === 1 ? 1 : 0;
         const found = searchAttempt(attempts[a], mt, pt, ctx, null, 30, beamWidth);
         if (found) {
           best = (tryInverse && a === 1) ? invertPath(found) : found;
@@ -926,6 +1119,7 @@ function solveCube(cube, mt, pt, nodeBudget, beamWidth, tryInverse) {
   for (let i = 0; i < list.length; i++) {
     if (ctx.nodes >= nodeBudget) break;
     SHORT_FRAME = { invFace: list[i].invFace, inv: list[i].inv, ax: list[i].ax };
+    SEARCH_RECORD_KEY = list[i].ax * 2 + (list[i].inv ? 1 : 0);
     const found = searchAttempt(list[i].c, mt, pt, ctx, best ? best.length : null, 30, beamWidth);
     if (found) {
       let total = list[i].inv ? invertPath(found) : found;
@@ -937,20 +1131,241 @@ function solveCube(cube, mt, pt, nodeBudget, beamWidth, tryInverse) {
   return best ? { moves: best, axis: bestAxis } : null;
 }
 
+// v5 per-cube pool selection (round 4, A1). Input: all phase-1 candidates
+// collected across the six frames (deduped by entry state). Output: up to
+// 24 candidates in (d1+h2, d1) order — 12 by lowest (d1+h2), 8 by
+// prefix-length tiers (best h2 per d1 tier, round-robin by d1 ascending),
+// 4 from the least-covered frames (fewest selected first, then lowest
+// total). The tier and frame slots exist because the trace showed the
+// (d1+h2) ranking alone is a weak guide (h2 underestimates the true suffix
+// by up to 7 moves on hard cubes), so the pool must keep diversity.
+function selectPoolV5(cands) {
+  const byState = new Map();
+  for (const s of cands) {
+    const k = midKey(s.mid);
+    const prev = byState.get(k);
+    if (!prev || s.p1.length < prev.p1.length ||
+      (s.p1.length === prev.p1.length && s.h2 < prev.h2)) byState.set(k, s);
+  }
+  const uniq = Array.from(byState.values());
+  uniq.sort((a, b) => ((a.p1.length + a.h2) - (b.p1.length + b.h2)) || (a.p1.length - b.p1.length));
+  const sel = [];
+  const inSel = new Set();
+  for (const s of uniq) {
+    if (sel.length >= 12) break;
+    sel.push(s);
+    inSel.add(s);
+  }
+  const byD1 = new Map();
+  for (const s of uniq) {
+    if (inSel.has(s)) continue;
+    const d = s.p1.length;
+    if (!byD1.has(d)) byD1.set(d, []);
+    byD1.get(d).push(s);
+  }
+  const tiers = Array.from(byD1.keys()).sort((a, b) => a - b);
+  let progressed = true;
+  while (sel.length < 20 && progressed) {
+    progressed = false;
+    for (const d of tiers) {
+      if (sel.length >= 20) break;
+      const list = byD1.get(d);
+      if (list && list.length) {
+        const s = list.shift();
+        sel.push(s);
+        inSel.add(s);
+        progressed = true;
+      }
+    }
+  }
+  const countByFrame = new Map();
+  for (const s of sel) {
+    const k = s.ax * 2 + (s.inv ? 1 : 0);
+    countByFrame.set(k, (countByFrame.get(k) || 0) + 1);
+  }
+  const rest = uniq.filter((s) => !inSel.has(s));
+  rest.sort((a, b) => {
+    const ka = a.ax * 2 + (a.inv ? 1 : 0), kb = b.ax * 2 + (b.inv ? 1 : 0);
+    return ((countByFrame.get(ka) || 0) - (countByFrame.get(kb) || 0)) ||
+      ((a.p1.length + a.h2) - (b.p1.length + b.h2));
+  });
+  for (const s of rest) {
+    if (sel.length >= 24) break;
+    sel.push(s);
+    inSel.add(s);
+    const k = s.ax * 2 + (s.inv ? 1 : 0);
+    countByFrame.set(k, (countByFrame.get(k) || 0) + 1);
+  }
+  sel.sort((a, b) => ((a.p1.length + a.h2) - (b.p1.length + b.h2)) || (a.p1.length - b.p1.length));
+  return sel;
+}
+
+// v5 first pass (round 4): probe (A3) -> layered beam collection (A2) ->
+// per-cube pool (A1) -> pooled phase-2. Returns {moves, axis} or null.
+// FRAME_P1 is filled per frame ({paths, frontier}) for the second-pass
+// resume. axisMode 2 = interleaved cube/inverse per axis (v4 order);
+// axisMode 3 = all cube attempts first (used by the mode-3 re-solve, which
+// keeps the v4 solveCube path — this function is only called with mode 2
+// from the base solve; mode 3 is listed here so the order is explicit).
+// Round-robin a pool across frames (ax, inv): each frame's entries stay
+// sorted by (d1+h2), but the try order interleaves them — best of frame 0,
+// best of frame 1, ..., second-best of frame 0, ... — so no frame's
+// candidates are starved by another frame's optimistic h2 entries.
+function orderPoolRoundRobin(pool) {
+  const groups = new Map();
+  for (const s of pool) {
+    const k = s.ax * 2 + (s.inv ? 1 : 0);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(s);
+  }
+  for (const g of groups.values()) g.sort((a, b) => (a.total - b.total) || (a.p1.length - b.p1.length));
+  const out = [];
+  let idx = 0, added = true;
+  while (added) {
+    added = false;
+    for (const g of groups.values()) {
+      if (idx < g.length) { out.push(g[idx]); added = true; }
+    }
+    idx++;
+  }
+  return out;
+}
+
+function solveCubeV5First(cube, mt, pt, nodeBudget, axisMode) {
+  const frames = [];
+  if (axisMode === 3) {
+    for (let ax = 0; ax < 3; ax++) {
+      const rc = conjugateCube(cube, ax);
+      frames.push({ c: rc, invFace: ROTATIONS[ax].invFace, inv: false, ax });
+    }
+    for (let ax = 0; ax < 3; ax++) {
+      const rc = conjugateCube(cube, ax);
+      frames.push({ c: invertCube(rc), invFace: ROTATIONS[ax].invFace, inv: true, ax });
+    }
+  } else {
+    for (let ax = 0; ax < 3; ax++) {
+      const rc = conjugateCube(cube, ax);
+      frames.push({ c: rc, invFace: ROTATIONS[ax].invFace, inv: false, ax });
+      frames.push({ c: invertCube(rc), invFace: ROTATIONS[ax].invFace, inv: true, ax });
+    }
+  }
+  const ctx = { nodes: 0, limit: nodeBudget };
+  const BEAM1 = V5_A2 ? V5_BEAM1 : 2000;
+  const MAXP1 = V5_A1 ? 24 : 10;
+  function scorePath(fr, p1) {
+    const mid = cloneCube(fr.c);
+    applyPath(mid, p1);
+    const h2 = Math.max(pt.cornP[cornPermCoord(mid.cp)], pt.edgeP[edge8Coord(mid.ep)],
+      pt.slicePermP[slicePermCoord(mid.ep)]);
+    return { p1, mid, h2, total: p1.length + h2, invFace: fr.invFace, inv: fr.inv, ax: fr.ax };
+  }
+  // (A3) Probe: narrow-beam phase-1 on every frame, each capped at 5% of
+  // the first-pass budget. Quality = best (d1+h2) found, or Infinity.
+  // Dead frames (no path in the probe) are skipped; the rest are ordered
+  // by quality for the full collection. If the probe finds nothing
+  // anywhere, the full order is kept (the wider beam may still find paths).
+  let order = frames.map((fr, i) => i);
+  if (V5_A3) {
+    const probeCap = Math.max(20000, Math.floor(nodeBudget * 0.05));
+    const quality = new Map();
+    for (let i = 0; i < frames.length; i++) {
+      const fr = frames[i];
+      const saved = ctx.limit;
+      ctx.limit = Math.min(ctx.limit, ctx.nodes + probeCap);
+      let bestTotal = Infinity;
+      if (V5_A2) {
+        const init = beamInitState(fr.c, pt);
+        if (init.tw === 0 && init.fl === 0 && init.sl === SLICE_SOLVED) {
+          bestTotal = 0;
+        } else {
+          const r = phase1Beam(new Map([[0, [init]]]), 12, mt, pt, ctx, 8, 512);
+          for (const p of r.paths) {
+            const t = scorePath(fr, p).total;
+            if (t < bestTotal) bestTotal = t;
+          }
+        }
+      } else {
+        const paths = phase1Find(fr.c, 12, mt, pt, ctx, 8, 512);
+        for (const p of paths) {
+          const t = scorePath(fr, p).total;
+          if (t < bestTotal) bestTotal = t;
+        }
+      }
+      ctx.limit = saved;
+      quality.set(i, bestTotal);
+    }
+    const live = frames.map((fr, i) => i).filter((i) => quality.get(i) !== Infinity)
+      .sort((a, b) => quality.get(a) - quality.get(b));
+    if (live.length > 0) order = live;
+  }
+  // Full phase-1 collection on the live frames, in quality order.
+  const cands = [];
+  for (const i of order) {
+    if (ctx.nodes >= ctx.limit) break;
+    const fr = frames[i];
+    SHORT_FRAME = { invFace: fr.invFace, inv: fr.inv, ax: fr.ax };
+    let paths;
+    if (V5_A2 && V5_BEAM_IMPL) {
+      const init = beamInitState(fr.c, pt);
+      if (init.tw === 0 && init.fl === 0 && init.sl === SLICE_SOLVED) {
+        paths = [[]];
+        FRAME_P1.set(fr.ax * 2 + (fr.inv ? 1 : 0), { paths, frontier: new Map() });
+      } else {
+        const r = phase1Beam(new Map([[0, [init]]]), 12, mt, pt, ctx, MAXP1, BEAM1);
+        paths = r.paths;
+        FRAME_P1.set(fr.ax * 2 + (fr.inv ? 1 : 0), { paths: r.paths, frontier: r.frontier });
+      }
+    } else {
+      paths = phase1Find(fr.c, 12, mt, pt, ctx, MAXP1, BEAM1);
+      FRAME_P1.set(fr.ax * 2 + (fr.inv ? 1 : 0), { paths, frontier: null });
+    }
+    for (const p1 of paths) cands.push(scorePath(fr, p1));
+  }
+  if (cands.length === 0) return null;
+  let pool;
+  if (V5_A1) {
+    pool = selectPoolV5(cands);
+  } else {
+    // v4-style pool: per-frame first-10 by collection order, merged across
+    // frames and sorted by (d1+h2) for the pooled phase-2. (The v4
+    // sequential frame order is not reproduced here — see solveBaseCube,
+    // which falls back to solveCube when V5_A1 is off and the ablation
+    // needs the exact v4 first pass.)
+    const perFrame = new Map();
+    for (const s of cands) {
+      const k = s.ax * 2 + (s.inv ? 1 : 0);
+      if (!perFrame.has(k)) perFrame.set(k, []);
+      if (perFrame.get(k).length < 10) perFrame.get(k).push(s);
+    }
+    pool = [];
+    for (const list of perFrame.values()) pool.push(...list);
+    pool.sort((a, b) => (a.total - b.total) || (a.p1.length - b.p1.length));
+  }
+  if (V5_RR) pool = orderPoolRoundRobin(pool);
+  LAST_POOL_WINNER = null;
+  const found = tryPoolEntries(pool, mt, pt, ctx, null, 30, true);
+  if (!found) return null;
+  return { moves: found, axis: LAST_POOL_WINNER ? LAST_POOL_WINNER.ax : -1 };
+}
+
 // One axis, cube only, full budget: the concentrated second pass. The
 // quota split of solveCube can starve a hard cube (no attempt gets enough
 // nodes to find anything); this guarantees the best axis (or the default
 // U/D axis when nothing was found) gets the whole budget, exactly as v1's
 // second pass did.
-function solveCubeAxis(cube, mt, pt, nodeBudget, beamWidth, ax) {
+function solveCubeAxis(cube, mt, pt, nodeBudget, beamWidth, ax, resume) {
   const ctx = { nodes: 0, limit: nodeBudget };
   const att = conjugateCube(cube, ax);
   let best = null;
   SHORT_FRAME = { invFace: ROTATIONS[ax].invFace, inv: false, ax };
+  SEARCH_RECORD_KEY = null; // the second pass must not overwrite the first pass's frontier record
+  if (resume) SEARCH_RESUME = resume;
   const found = searchAttempt(att, mt, pt, ctx, null, 20, beamWidth);
+  SEARCH_RESUME = null;
   if (found) best = mapPathBack(found, ROTATIONS[ax].invFace);
   if (!best) {
     SHORT_FRAME = { invFace: ROTATIONS[ax].invFace, inv: false, ax };
+    SEARCH_RECORD_KEY = null;
     const found2 = searchAttempt(att, mt, pt, ctx, null, 30, beamWidth);
     if (found2) best = mapPathBack(found2, ROTATIONS[ax].invFace);
   }
@@ -984,6 +1399,7 @@ function rescueCube(cube, mt, pt) {
   for (let i = 0; i < list.length; i++) {
     if (ctx.nodes >= ctx.limit) break;
     SHORT_FRAME = { invFace: list[i].invFace, inv: list[i].inv, ax: list[i].ax };
+    SEARCH_RECORD_KEY = null;
     const found = searchAttempt(list[i].c, mt, pt, ctx, best ? best.length : null, 30, RESCUE_BEAM);
     if (found) {
       let total = list[i].inv ? invertPath(found) : found;
@@ -1094,19 +1510,40 @@ function shortenByID(cube, best, mt, pt) {
 }
 
 // Base solve: first pass + concentrated second pass + rescue. Returns
-// { moves, axis } (raw, unnormalized) or null.
-function solveBaseCube(cube, mt, pt) {
+// { moves, axis } (raw, unnormalized) or null. useV5 selects the v5 first
+// pass (solveCubeV5First, A1/A2/A3) and the frontier-resume second pass;
+// the mode-3 re-solve calls this with useV5=false and keeps the v4 path.
+function solveBaseCube(cube, mt, pt, useV5) {
+  FRAME_P1.clear();
+  SEARCH_RESUME = null;
+  SEARCH_RECORD_KEY = null;
   let best = null;
   let bestAxis = -1;
-  const first = solveCube(cube, mt, pt, NODES_PER_CUBE, 2000, true);
+  let first = null;
+  if (useV5 && (V5_A1 || V5_A2)) {
+    first = solveCubeV5First(cube, mt, pt, NODES_PER_CUBE, AXIS_MODE);
+  } else {
+    first = solveCube(cube, mt, pt, NODES_PER_CUBE, 2000, true);
+  }
   if (first) { best = first.moves; bestAxis = first.axis; }
+  if (V5_DBG) console.error('DBG first=' + (first ? first.moves.length : 'null') + ' axis=' + (first ? first.axis : -1));
   if (!best || best.length > 22) {
     // (e) Skip rule: a first-pass answer of 22 or fewer skips the
     // concentrated second pass — it improves short cubes only rarely
     // (1 cube in 60 tuning cubes: holdout-101 i007, 21 -> 19) while
     // costing ~60% of the wall. The second pass still runs for unsolved
     // cubes and for first-pass answers of 23 or more.
-    const second = solveCubeAxis(cube, mt, pt, NODES_PER_CUBE * 2, 10000, first ? first.axis : 0);
+    let second = null;
+    if (useV5 && V5_A2) {
+      // A2 resume: the second pass expands the first pass's unexpanded
+      // frontier tier (768 -> 1536 total) on the best axis instead of a
+      // fresh wide beam.
+      const rec = FRAME_P1.get((first ? first.axis : 0) * 2);
+      second = solveCubeAxis(cube, mt, pt, NODES_PER_CUBE * V5_SECOND_MULT, V5_RESUME ? 768 : 10000,
+        first ? first.axis : 0, V5_RESUME && rec && rec.frontier ? rec : null);
+    } else {
+      second = solveCubeAxis(cube, mt, pt, NODES_PER_CUBE * V5_SECOND_MULT, 10000, first ? first.axis : 0);
+    }
     if (second && (!best || second.length < best.length)) best = second;
   }
   if (!best) {
@@ -1127,7 +1564,7 @@ function solveOne(facelet, mt, pt) {
     return null;
   }
   SHORT_POOL.length = 0;
-  const base = solveBaseCube(cube, mt, pt);
+  const base = solveBaseCube(cube, mt, pt, true);
   if (!base) return null;
   let best = normalizePath(base.moves);
   const bestAxis = base.axis;
@@ -1151,7 +1588,7 @@ function solveOne(facelet, mt, pt) {
     idGain = beforeId - best.length;
     idImproved = idGain > 0;
   }
-  if (best.length >= 24 && (!idImproved || idGain <= 1)) {
+  if (best.length >= 24 && (V5_D_GATE || !idImproved || idGain <= 1)) {
     // (d) Inverse concentrated second pass, same 2x budget as the
     // forward second pass, on the best axis.
     const inv = invertCube(cube);
@@ -1171,7 +1608,7 @@ function solveOne(facelet, mt, pt) {
     // main lever.)
     const saved = AXIS_MODE;
     AXIS_MODE = 3;
-    const m3 = solveBaseCube(cube, mt, pt);
+    const m3 = solveBaseCube(cube, mt, pt, false);
     AXIS_MODE = saved;
     if (m3 && m3.moves.length < best.length) {
       const cand = normalizePath(m3.moves);
