@@ -159,6 +159,31 @@ function invertPath(path) {
   return out;
 }
 
+// Normalization (round 2, experiment 1a): merge adjacent moves on the same
+// face. Two adjacent moves on face f total (p1+1)+(p2+1) quarter turns mod 4:
+// 0 -> both vanish, 1 -> quarter, 2 -> half, 3 -> counter-quarter. The
+// phase-1 path and the phase-2 path each have no same-face adjacency, so the
+// only place this can fire is the phase-1/phase-2 boundary; the merged move
+// is still a legal move and the merged path solves the same cube (verified
+// by the replay check in solveOne). Measured on v2's trajectories: 1 merge
+// in 60 cubes (holdout-103 i008, 28 -> 27 moves, +1,732 on that group).
+function normalizePath(path) {
+  const out = [];
+  for (const m of path) {
+    const top = out.length ? out[out.length - 1] : -1;
+    if (top >= 0 && ((top / 3) | 0) === ((m / 3) | 0)) {
+      const total = ((top % 3) + 1 + (m % 3) + 1) % 4;
+      out.pop();
+      if (total === 1) out.push(((m / 3) | 0) * 3 + 0);
+      else if (total === 2) out.push(((m / 3) | 0) * 3 + 1);
+      else if (total === 3) out.push(((m / 3) | 0) * 3 + 2);
+    } else {
+      out.push(m);
+    }
+  }
+  return out;
+}
+
 // Whole-cube rotations, for the three-axis search (experiment A). A rotation
 // is a 3x3 map over the coordinate axes. Each facelet sits at a physical
 // position with an outward normal, derived from the facelet tables above:
@@ -583,13 +608,29 @@ function phase1Find(cube, depthLimit, mt, pt, ctx, maxPaths, beamWidth) {
 // reach the solved state in few moves). Iterative deepening re-explores
 // every level and proved far too expensive here. A transposition table
 // prunes revisits.
-function phase2Find(cube, maxDepth, mt, pt, ctx) {
+//
+// Experiment 1b (boundary-aware search). BOUNDARY_MODE 0 = v1 behaviour
+// (the phase-2 search knows nothing about the phase-1 boundary).
+// BOUNDARY_MODE 1: phase2Find takes the phase-1 path's last face and
+// power; a first move on that face merges with it (R + R2 -> R' costs 0
+// extra moves, R2 + R2 cancels and costs -1), so the DFS may search 1-2
+// levels deeper on that branch. Only the first move is discounted (deeper
+// moves always cost 1), so the depth still strictly decreases after the
+// first move and the search terminates. The returned path is the naive
+// concatenation; solveOne's normalizePath merges the boundary pair in the
+// final answer. The phase-1 last move is never U/D (a U/D move preserves
+// twist/flip/slice, so it can never be the move that first enters the
+// subgroup), so the boundary face is always a side face and its first
+// phase-2 move is always the half turn.
+const BOUNDARY_MODE = 0; // REVERTED (round 2): the boundary-aware search fails its bar (see NOTES) — median +2,660 < +5k, worst group -36,714. Normalization (1a) stays.
+
+function phase2Find(cube, maxDepth, mt, pt, ctx, boundaryFace, boundaryPow) {
   const cp0 = cornPermCoord(cube.cp);
   const ep0 = edge8Coord(cube.ep);
   const sp0 = slicePermCoord(cube.ep);
   const path = [];
   const tt = new Map();
-  function dfs(cp, ep, sp, depth, lastFace) {
+  function dfs(cp, ep, sp, depth, lastFace, first) {
     if (ctx.nodes >= ctx.limit) return false;
     ctx.nodes++;
     if (cp === 0 && ep === 0 && sp === 0) return true;
@@ -613,14 +654,25 @@ function phase2Find(cube, maxDepth, mt, pt, ctx) {
     }
     cands.sort((a, b) => (a.h - b.h) || (a.hm - b.hm) || (a.m - b.m));
     for (const c of cands) {
+      // Cost of this move in merged accounting: 1 normally; 0 when it
+      // merges with the phase-1 boundary move into a single move; -1 when
+      // the two cancel. Only the first move of the phase-2 path can merge.
+      let cost = 1;
+      if (first && BOUNDARY_MODE && boundaryFace !== undefined && boundaryFace >= 0) {
+        const face = (c.m / 3) | 0;
+        if (face === boundaryFace) {
+          const merged = ((boundaryPow + 1) + ((c.m % 3) + 1)) % 4;
+          cost = merged === 0 ? -1 : 0;
+        }
+      }
       path.push(c.m);
-      if (dfs(c.ncp, c.nep, c.nsp, depth - 1, (c.m / 3) | 0)) return true;
+      if (dfs(c.ncp, c.nep, c.nsp, depth - cost, (c.m / 3) | 0, false)) return true;
       path.pop();
       if (ctx.nodes >= ctx.limit) return false;
     }
     return false;
   }
-  if (dfs(cp0, ep0, sp0, maxDepth, -1)) return path.slice();
+  if (dfs(cp0, ep0, sp0, maxDepth, -1, true)) return path.slice();
   return null;
 }
 
@@ -662,11 +714,11 @@ const C_MODE = 2;
 const C_CAP = 100000;
 const C_DEEP_K = 3;
 
-function phase2Capped(mid, limit2, mt, pt, ctx, cap) {
-  if (!cap) return phase2Find(mid, limit2, mt, pt, ctx);
+function phase2Capped(mid, limit2, mt, pt, ctx, cap, boundaryFace, boundaryPow) {
+  if (!cap) return phase2Find(mid, limit2, mt, pt, ctx, boundaryFace, boundaryPow);
   const saved = ctx.limit;
   ctx.limit = Math.min(ctx.limit, ctx.nodes + cap);
-  const r = phase2Find(mid, limit2, mt, pt, ctx);
+  const r = phase2Find(mid, limit2, mt, pt, ctx, boundaryFace, boundaryPow);
   ctx.limit = saved;
   return r;
 }
@@ -722,7 +774,8 @@ function searchAttempt(att, mt, pt, ctx, bestLen, target, beamWidth) {
     if (limit2 > s.h2 + 3) limit2 = s.h2 + 3;
     if (limit2 > 18) limit2 = 18;
     if (limit2 < s.h2) continue;
-    const p2 = phase2Capped(s.mid, limit2, mt, pt, ctx, cap);
+    const lastM = s.p1[s.p1.length - 1];
+    const p2 = phase2Capped(s.mid, limit2, mt, pt, ctx, cap, (lastM / 3) | 0, lastM % 3);
     if (!p2) continue;
     const total = s.p1.concat(p2);
     if (!best || total.length < best.length) best = total;
@@ -742,7 +795,8 @@ function searchAttempt(att, mt, pt, ctx, bestLen, target, beamWidth) {
       if (limit2 > 18) limit2 = 18;
       if (limit2 < s.h2) continue;
       tried++;
-      const p2 = phase2Capped(s.mid, limit2, mt, pt, ctx, cap);
+      const lastM2 = s.p1[s.p1.length - 1];
+      const p2 = phase2Capped(s.mid, limit2, mt, pt, ctx, cap, (lastM2 / 3) | 0, lastM2 % 3);
       if (!p2) continue;
       const total = s.p1.concat(p2);
       if (total.length < best.length) best = total;
@@ -758,7 +812,8 @@ function searchAttempt(att, mt, pt, ctx, bestLen, target, beamWidth) {
     let limit2 = (curBest !== null ? curBest - 1 : target) - s.p1.length;
     if (limit2 > 18) limit2 = 18;
     if (limit2 < s.h2) continue;
-    const p2 = phase2Capped(s.mid, limit2, mt, pt, ctx, cap);
+    const lastM3 = s.p1[s.p1.length - 1];
+    const p2 = phase2Capped(s.mid, limit2, mt, pt, ctx, cap, (lastM3 / 3) | 0, lastM3 % 3);
     if (!p2) continue;
     const total = s.p1.concat(p2);
     if (!best || total.length < best.length) best = total;
@@ -781,7 +836,7 @@ function searchAttempt(att, mt, pt, ctx, bestLen, target, beamWidth) {
 // starve the very attempt that would solve a hard cube) in a single
 // target-30 pass; searchAttempt's internal tight pass (h2+3) prefers
 // short solutions and its loose pass is the fallback.
-const AXIS_MODE = 2;
+const AXIS_MODE = 2; // REVERTED (round 2): mode 3 fails its bar (see NOTES) — median +6,557 < +10k, two groups drop >5k.
 
 function solveCube(cube, mt, pt, nodeBudget, beamWidth, tryInverse) {
   // Returns { moves, axis } or null; axis is the frame axis that produced
@@ -884,6 +939,43 @@ function solveCubeAxis(cube, mt, pt, nodeBudget, beamWidth, ax) {
   return best;
 }
 
+// Rescue pass (round 2, experiment 3, phase A): for cubes the main flow
+// could not solve at all. The main flow's phase-1 beam (2000) misses paths
+// the wider beam finds: on holdout-103 i002 the beam-2000 search finds a
+// phase-1 path on only 2 of 6 frames (and the second pass, beam 10000 on one
+// axis only, finds none on axis 0), while beam 10000 finds paths on 5 of 6
+// frames at depth 12. So the rescue re-runs the six frames with the wide
+// beam (10000) and a fresh node budget, keeping the best solution. It stops
+// early once a solution of 18 moves or fewer is found: for a rescue, any
+// solution is worth ~450-590 points against 0, and chasing shorter ones is
+// a poor use of the shared wall budget. Phase B (deepening the most
+// promising candidates when the tight phase-2 pass finds nothing) is a
+// separate step, added only if phase A alone leaves cubes unsolved.
+const RESCUE_NODES = 12000000;
+const RESCUE_BEAM = 10000;
+
+function rescueCube(cube, mt, pt) {
+  const list = [];
+  for (let ax = 0; ax < 3; ax++) {
+    const rc = conjugateCube(cube, ax);
+    list.push({ c: rc, invFace: ROTATIONS[ax].invFace, inv: false, ax });
+    list.push({ c: invertCube(rc), invFace: ROTATIONS[ax].invFace, inv: true, ax });
+  }
+  const ctx = { nodes: 0, limit: RESCUE_NODES };
+  let best = null;
+  for (let i = 0; i < list.length; i++) {
+    if (ctx.nodes >= ctx.limit) break;
+    const found = searchAttempt(list[i].c, mt, pt, ctx, best ? best.length : null, 30, RESCUE_BEAM);
+    if (found) {
+      let total = list[i].inv ? invertPath(found) : found;
+      total = mapPathBack(total, list[i].invFace);
+      if (!best || total.length < best.length) best = total;
+    }
+    if (best && best.length <= 18) break;
+  }
+  return best;
+}
+
 // ---------------------------------------------------------------------------
 // Driver. Reads every instance, solves it, replays the answer on the parsed
 // cube to prove it really solves it, and writes solution.txt. Two passes:
@@ -895,7 +987,11 @@ import { readdirSync, readFileSync, writeFileSync, mkdirSync, existsSync } from 
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR || '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR || '/output';
-const NODES_PER_CUBE = 2000000;
+// Experiment 2 (round 2): node-budget scaling. BUDGET_SCALE multiplies the
+// per-cube budget (first pass and the second pass's 2x multiplier); the
+// rescue's own budget is untouched. 1.0 = v2 baseline.
+const BUDGET_SCALE = 1.30;
+const NODES_PER_CUBE = Math.round(2000000 * BUDGET_SCALE);
 
 function pathText(moves) {
   return moves && moves.length > 0 ? moves.map((m) => MOVE_NAME[m]).join(' ') : '';
@@ -918,9 +1014,17 @@ function solveOne(facelet, mt, pt) {
     const second = solveCubeAxis(cube, mt, pt, NODES_PER_CUBE * 2, 10000, first ? first.axis : 0);
     if (second && (!best || second.length < best.length)) best = second;
   }
+  if (!best) {
+    // Rescue pass for cubes nothing else could solve: wide beam over all
+    // six frames with a fresh budget (see rescueCube).
+    const rescued = rescueCube(cube, mt, pt);
+    if (rescued) best = rescued;
+  }
   if (!best) return null;
-  // Prove the answer: replay it on the parsed cube. A wrong answer scores
-  // nothing and is worse than an empty one, so only keep a verified solve.
+  // Normalize the answer (same-face merge at the phase boundary), then
+  // prove it: replay it on the parsed cube. A wrong answer scores nothing
+  // and is worse than an empty one, so only keep a verified solve.
+  best = normalizePath(best);
   const check = cloneCube(cube);
   applyPath(check, best);
   if (!isSolved(check)) return null;
