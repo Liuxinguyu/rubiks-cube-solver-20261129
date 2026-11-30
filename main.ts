@@ -538,7 +538,7 @@ function buildPruneTables(mt) {
   // Solved state's coordinates: twist 0, flip 0, slice 494 (slice edges at
   // positions 8..11), corner perm 0, edge8 perm 0, slice perm 0.
   const solvedSlice = sliceCoord([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
-  return {
+  const tables = {
     twistP: buildPrune(mt.twistM, 2187, 18, 0),
     flipP: buildPrune(mt.flipM, 2048, 18, 0),
     sliceP: buildPrune(mt.sliceM, 495, 18, solvedSlice),
@@ -546,6 +546,46 @@ function buildPruneTables(mt) {
     edgeP: buildPrune(mt.edgeM, 40320, 10, 0),
     slicePermP: buildPrune(mt.slicePermM, 24, 10, 0),
   };
+  if (V6_A4) {
+    const joint = buildJointPrune(mt);
+    tables.twistSliceP = joint.table;
+    V6_A4_STATS = { unvisited: joint.unvisited, maxDepth: joint.maxDepth, buildMs: joint.buildMs, reached: joint.reached };
+  }
+  return tables;
+}
+
+// v6 A4: joint (twist, slice) pruning table, 2187*495 = 1,082,565 entries.
+// BFS from solved (twist 0, slice 494) over the 18 HTM moves, reusing the
+// existing twistM and sliceM move tables. The joint distance is the exact
+// distance in the (twist, slice) projection, so it is admissible and is
+// >= max(twistP, sliceP) everywhere. Storage is a Uint8Array (1.03 MiB);
+// the BFS queue is an Int32Array (4.13 MiB, transient during the build).
+function buildJointPrune(mt) {
+  const t0 = Date.now();
+  const N_TW = 2187, N_SL = 495;
+  const table = new Uint8Array(N_TW * N_SL).fill(255);
+  const start = 0 * N_SL + 494;
+  table[start] = 0;
+  const queue = new Int32Array(N_TW * N_SL);
+  let qh = 0, qt = 0;
+  queue[qt++] = start;
+  let maxDepth = 0;
+  while (qh < qt) {
+    const cur = queue[qh++];
+    const d = table[cur];
+    const tw = (cur / N_SL) | 0;
+    const sl = cur % N_SL;
+    const nd = d + 1;
+    for (let m = 0; m < 18; m++) {
+      const ntw = mt.twistM[tw * 18 + m];
+      const nsl = mt.sliceM[sl * 18 + m];
+      const ni = ntw * N_SL + nsl;
+      if (table[ni] === 255) { table[ni] = nd; if (nd > maxDepth) maxDepth = nd; queue[qt++] = ni; }
+    }
+  }
+  let unvisited = 0;
+  for (let i = 0; i < table.length; i++) if (table[i] === 255) unvisited++;
+  return { table, unvisited, maxDepth, buildMs: Date.now() - t0, reached: qt };
 }
 
 // ---------------------------------------------------------------------------
@@ -574,13 +614,14 @@ function phase1Find(cube, depthLimit, mt, pt, ctx, maxPaths, beamWidth) {
     const next = [];
     const seen = new Set();
     for (const st of beam) {
+      V6_P1_EXPAND++;
       for (let m = 0; m < 18; m++) {
         const face = (m / 3) | 0;
         if (face === st.lastFace) continue;
         const ntw = mt.twistM[st.tw * 18 + m];
         const nfl = mt.flipM[st.fl * 18 + m];
         const nsl = mt.sliceM[st.sl * 18 + m];
-        if (pt.twistP[ntw] > remaining || pt.flipP[nfl] > remaining || pt.sliceP[nsl] > remaining) continue;
+        if (V6_A4 ? (pt.twistSliceP[ntw * 495 + nsl] > remaining || pt.flipP[nfl] > remaining) : (pt.twistP[ntw] > remaining || pt.flipP[nfl] > remaining || pt.sliceP[nsl] > remaining)) continue;
         if (ntw === 0 && nfl === 0 && nsl === SLICE_SOLVED) {
           paths.push(st.path.concat(m));
           if (paths.length >= maxPaths) return paths;
@@ -590,7 +631,7 @@ function phase1Find(cube, depthLimit, mt, pt, ctx, maxPaths, beamWidth) {
         if (seen.has(key)) continue;
         seen.add(key);
         next.push({ tw: ntw, fl: nfl, sl: nsl, path: st.path.concat(m), lastFace: face,
-          h: pt.twistP[ntw] + pt.flipP[nfl] + pt.sliceP[nsl] });
+          h: V6_A4 ? (pt.twistSliceP[ntw * 495 + nsl] + pt.flipP[nfl]) : (pt.twistP[ntw] + pt.flipP[nfl] + pt.sliceP[nsl]) });
       }
       ctx.nodes += 18;
       if (ctx.nodes >= ctx.limit) return paths;
@@ -615,6 +656,10 @@ function phase1Find(cube, depthLimit, mt, pt, ctx, maxPaths, beamWidth) {
 // compares the two beam implementations cleanly.
 // ---------------------------------------------------------------------------
 
+const V6_A4 = process.env.V6_A4_OFF === '1' ? 0 : 1; // round 6 A4: joint (twist, slice) pruning table; 0 = v5 behaviour (three separate tables)
+let V6_A4_STATS = null; // { unvisited, maxDepth, buildMs, reached } from the joint build
+let V6_P1_EXPAND = 0; // round 6 diagnostic: phase-1 beam states expanded (all calls, current cube)
+
 const V5_A1 = 1; // per-cube 24-slot pool (round 4, A1); 0 = v4 per-frame pool
 const V5_A2 = 1; // layered beam + frontier resume (round 4, A2); 0 = v4 beam
 const V5_RESUME = 1; // second pass resumes the frontier (1) or fresh wide beam (0)
@@ -631,7 +676,7 @@ function beamInitState(cube, pt) {
   const fl = flipCoord(cube.eo);
   const sl = sliceCoord(cube.ep);
   return { tw, fl, sl, path: [], lastFace: -1,
-    h: pt.twistP[tw] + pt.flipP[fl] + pt.sliceP[sl] };
+    h: V6_A4 ? (pt.twistSliceP[tw * 495 + sl] + pt.flipP[fl]) : (pt.twistP[tw] + pt.flipP[fl] + pt.sliceP[sl]) };
 }
 
 function phase1Beam(startByDepth, depthLimit, mt, pt, ctx, maxPaths, beamWidth) {
@@ -662,13 +707,14 @@ function phase1Beam(startByDepth, depthLimit, mt, pt, ctx, maxPaths, beamWidth) 
     const next = [];
     const seenNext = new Set();
     for (const st of beam) {
+      V6_P1_EXPAND++;
       for (let m = 0; m < 18; m++) {
         const face = (m / 3) | 0;
         if (face === st.lastFace) continue;
         const ntw = mt.twistM[st.tw * 18 + m];
         const nfl = mt.flipM[st.fl * 18 + m];
         const nsl = mt.sliceM[st.sl * 18 + m];
-        if (pt.twistP[ntw] > remaining || pt.flipP[nfl] > remaining || pt.sliceP[nsl] > remaining) continue;
+        if (V6_A4 ? (pt.twistSliceP[ntw * 495 + nsl] > remaining || pt.flipP[nfl] > remaining) : (pt.twistP[ntw] > remaining || pt.flipP[nfl] > remaining || pt.sliceP[nsl] > remaining)) continue;
         if (ntw === 0 && nfl === 0 && nsl === SLICE_SOLVED) {
           paths.push(st.path.concat(m));
           if (paths.length >= maxPaths) return { paths, frontier };
@@ -678,7 +724,7 @@ function phase1Beam(startByDepth, depthLimit, mt, pt, ctx, maxPaths, beamWidth) 
         if (seenNext.has(key)) continue;
         seenNext.add(key);
         next.push({ tw: ntw, fl: nfl, sl: nsl, path: st.path.concat(m), lastFace: face,
-          h: pt.twistP[ntw] + pt.flipP[nfl] + pt.sliceP[nsl] });
+          h: V6_A4 ? (pt.twistSliceP[ntw * 495 + nsl] + pt.flipP[nfl]) : (pt.twistP[ntw] + pt.flipP[nfl] + pt.sliceP[nsl]) });
       }
       ctx.nodes += 18;
       if (ctx.nodes >= ctx.limit) return { paths, frontier };
@@ -832,6 +878,110 @@ function phase2Capped(mid, limit2, mt, pt, ctx, cap, boundaryFace, boundaryPow) 
   const r = phase2Find(mid, limit2, mt, pt, ctx, boundaryFace, boundaryPow);
   ctx.limit = saved;
   return r;
+}
+
+// ---------------------------------------------------------------------------
+// Round 6 step 2: resumable phase-2 DFS task.
+// The recursive phase2Find cannot be resumed: a node cap abandons its
+// stack, and re-running repeats the work (round 1 measured the cap-only
+// variant C_MODE 1 at -9,175 on practice and rejected it). This task keeps
+// the explicit DFS stack + transposition map in memory and steps it in
+// node slices, so a capped task resumes with zero re-run. The iterative
+// loop mirrors the recursive dfs exactly: one ctx.nodes++ per node visit
+// (before the solved/depth/prune/tt checks), same candidate generation /
+// filter / sort, same boundary cost (dead while BOUNDARY_MODE is 0), same
+// tt key and "prev >= depth" prune. A frame's idx == -1 means "pushed but
+// not yet visited"; the visit is where the node is counted. When a slice
+// or the shared budget runs out mid-search the step returns 'capped' with
+// the stack left at the frontier, so the next step continues exactly where
+// this one stopped. Verify with --task-verify (recursive vs task, sliced)
+// before any interleaved run counts.
+// ---------------------------------------------------------------------------
+function phase2Task(mid, maxDepth, mt, pt, boundaryFace, boundaryPow) {
+  return {
+    mt, pt, boundaryFace, boundaryPow,
+    stack: [{
+      cp: cornPermCoord(mid.cp), ep: edge8Coord(mid.ep), sp: slicePermCoord(mid.ep),
+      depth: maxDepth, lastFace: -1, first: true, cands: null, idx: -1,
+    }],
+    path: [],
+    tt: new Map(),
+    done: false,
+  };
+}
+
+function phase2Step(task, ctx, slice) {
+  // Steps the task for up to `slice` more node visits (ctx.nodes
+  // increments). Returns { status, path, nodes }: 'found' (path is the
+  // phase-2 suffix), 'exhausted' (no solution at this depth), or 'capped'
+  // (slice or shared budget spent; call again to resume — stack and tt
+  // are preserved, nothing is re-run).
+  const { mt, pt } = task;
+  const stack = task.stack;
+  const path = task.path;
+  const tt = task.tt;
+  let used = 0;
+  while (stack.length > 0) {
+    const fr = stack[stack.length - 1];
+    if (fr.idx === -1) {
+      // First visit of this node: mirrors the top of recursive dfs.
+      if (ctx.nodes >= ctx.limit || used >= slice) return { status: 'capped', path: null, nodes: used };
+      ctx.nodes++; used++;
+      if (fr.cp === 0 && fr.ep === 0 && fr.sp === 0) {
+        task.done = true;
+        return { status: 'found', path: path.slice(), nodes: used };
+      }
+      if (fr.depth === 0) { stack.pop(); if (stack.length > 0) path.pop(); continue; }
+      if (Math.max(pt.cornP[fr.cp], pt.edgeP[fr.ep], pt.slicePermP[fr.sp]) > fr.depth) {
+        stack.pop(); if (stack.length > 0) path.pop(); continue;
+      }
+      const key = (fr.cp * 40320 + fr.ep) * 24 + fr.sp;
+      const prev = tt.get(key);
+      if (prev !== undefined && prev >= fr.depth) {
+        stack.pop(); if (stack.length > 0) path.pop(); continue;
+      }
+      tt.set(key, fr.depth);
+      const cands = [];
+      for (let k = 0; k < 10; k++) {
+        const m = PHASE2_MOVES[k];
+        const face = (m / 3) | 0;
+        if (face === fr.lastFace) continue;
+        const ncp = mt.cornM[fr.cp * 10 + k];
+        const nep = mt.edgeM[fr.ep * 10 + k];
+        const nsp = mt.slicePermM[fr.sp * 10 + k];
+        if (pt.cornP[ncp] > fr.depth - 1 || pt.edgeP[nep] > fr.depth - 1 || pt.slicePermP[nsp] > fr.depth - 1) continue;
+        cands.push({ m, ncp, nep, nsp,
+          h: pt.cornP[ncp] + pt.edgeP[nep] + pt.slicePermP[nsp],
+          hm: Math.max(pt.cornP[ncp], pt.edgeP[nep], pt.slicePermP[nsp]) });
+      }
+      cands.sort((a, b) => (a.h - b.h) || (a.hm - b.hm) || (a.m - b.m));
+      fr.cands = cands;
+      fr.idx = 0;
+    }
+    if (fr.idx < fr.cands.length) {
+      const c = fr.cands[fr.idx++];
+      let cost = 1;
+      if (fr.first && BOUNDARY_MODE && task.boundaryFace !== undefined && task.boundaryFace >= 0) {
+        const face = (c.m / 3) | 0;
+        if (face === task.boundaryFace) {
+          const merged = ((task.boundaryPow + 1) + ((c.m % 3) + 1)) % 4;
+          cost = merged === 0 ? -1 : 0;
+        }
+      }
+      path.push(c.m);
+      stack.push({
+        cp: c.ncp, ep: c.nep, sp: c.nsp,
+        depth: fr.depth - cost, lastFace: (c.m / 3) | 0, first: false,
+        cands: null, idx: -1,
+      });
+      continue;
+    }
+    // All candidates tried: this node is exhausted; backtrack.
+    stack.pop();
+    if (stack.length > 0) path.pop();
+  }
+  task.done = true;
+  return { status: 'exhausted', path: null, nodes: used };
 }
 
 // The entry that produced the current best in the last tryPoolEntries call
@@ -1348,6 +1498,275 @@ function solveCubeV5First(cube, mt, pt, nodeBudget, axisMode) {
   return { moves: found, axis: LAST_POOL_WINNER ? LAST_POOL_WINNER.ax : -1 };
 }
 
+// Round 6 step 2: interleaved first pass. Same frame setup, A3 probe and
+// phase-1 collection as v5, but phase-2 work is interleaved with candidate
+// generation instead of waiting for the whole 60-entry pool: after each
+// frame's collection the new candidates join an active pool (at most 24
+// tasks: 16 by d1+h2, 8 reserved for other competitive frames / prefix
+// lengths) and get a phase-2 batch. Phase 2 is split in two, both driven
+// by the resumable phase2Task (a batch cap without resume was measured
+// -9,175 in round 1 and rejected, so every capped task is resumed, never
+// abandoned):
+//   Phase A (tight): limit2 = min(best-1-d1, h2+3, 18), the v5 tight pass,
+//     but round-robined in ~50k-node slices per entry with resume.
+//   Phase B (deepening): for entries that can still beat the best
+//     (d1+h2 < best, or all entries when nothing is found yet),
+//     limit2 = min(best-1-d1, 18) — the depth v5's loose pass would use,
+//     but per entry and interleaved, instead of only when nothing was
+//     found. This is the fix for 403 i001: its best entry (d1=9, h2=5,
+//     total 14) needs a suffix of ~11, which v5's tight (8) and deep (9)
+//     passes can never reach and whose loose pass never runs once a
+//     23 exists. Dedup key = full entry state + last phase-1 move (the
+//     boundary context: normalizePath merges the boundary pair, so the
+//     last p1 move affects the final length even with BOUNDARY_MODE 0).
+// d1+h2 orders only; it is never a hard prune. Side effects match
+// tryPoolEntries: every found (entry, p2) feeds SHORT_POOL for the ID
+// stage, and LAST_POOL_WINNER tracks the best entry (second-pass axis).
+const V6_P2_BATCH = 50000; // phase-2 nodes per task per sweep
+const V6_INTERLEAVE = process.env.V6_INTERLEAVE_OFF === '1' ? 0 : 1;
+
+function solveCubeV6First(cube, mt, pt, nodeBudget, axisMode) {
+  const frames = [];
+  if (axisMode === 3) {
+    for (let ax = 0; ax < 3; ax++) {
+      const rc = conjugateCube(cube, ax);
+      frames.push({ c: rc, invFace: ROTATIONS[ax].invFace, inv: false, ax });
+    }
+    for (let ax = 0; ax < 3; ax++) {
+      const rc = conjugateCube(cube, ax);
+      frames.push({ c: invertCube(rc), invFace: ROTATIONS[ax].invFace, inv: true, ax });
+    }
+  } else {
+    for (let ax = 0; ax < 3; ax++) {
+      const rc = conjugateCube(cube, ax);
+      frames.push({ c: rc, invFace: ROTATIONS[ax].invFace, inv: false, ax });
+      frames.push({ c: invertCube(rc), invFace: ROTATIONS[ax].invFace, inv: true, ax });
+    }
+  }
+  const ctx = { nodes: 0, limit: nodeBudget };
+  const BEAM1 = V5_A2 ? V5_BEAM1 : 2000;
+  const MAXP1 = V5_A1 ? 24 : 10;
+  function scorePath(fr, p1) {
+    const mid = cloneCube(fr.c);
+    applyPath(mid, p1);
+    const h2 = Math.max(pt.cornP[cornPermCoord(mid.cp)], pt.edgeP[edge8Coord(mid.ep)],
+      pt.slicePermP[slicePermCoord(mid.ep)]);
+    return { p1, mid, h2, total: p1.length + h2, invFace: fr.invFace, inv: fr.inv, ax: fr.ax };
+  }
+  // (A3) Probe: identical to v5 — narrow-beam phase-1 on every frame,
+  // each capped at 5% of the first-pass budget; dead frames skipped, the
+  // rest ordered by best (d1+h2) found.
+  let order = frames.map((fr, i) => i);
+  if (V5_A3) {
+    const probeCap = Math.max(20000, Math.floor(nodeBudget * 0.05));
+    const quality = new Map();
+    for (let i = 0; i < frames.length; i++) {
+      const fr = frames[i];
+      const saved = ctx.limit;
+      ctx.limit = Math.min(ctx.limit, ctx.nodes + probeCap);
+      let bestTotal = Infinity;
+      if (V5_A2) {
+        const init = beamInitState(fr.c, pt);
+        if (init.tw === 0 && init.fl === 0 && init.sl === SLICE_SOLVED) {
+          bestTotal = 0;
+        } else {
+          const r = phase1Beam(new Map([[0, [init]]]), 12, mt, pt, ctx, 8, 512);
+          for (const p of r.paths) {
+            const t = scorePath(fr, p).total;
+            if (t < bestTotal) bestTotal = t;
+          }
+        }
+      } else {
+        const paths = phase1Find(fr.c, 12, mt, pt, ctx, 8, 512);
+        for (const p of paths) {
+          const t = scorePath(fr, p).total;
+          if (t < bestTotal) bestTotal = t;
+        }
+      }
+      ctx.limit = saved;
+      quality.set(i, bestTotal);
+    }
+    const live = frames.map((fr, i) => i).filter((i) => quality.get(i) !== Infinity)
+      .sort((a, b) => quality.get(a) - quality.get(b));
+    if (live.length > 0) order = live;
+  }
+  // Active pool: at most 24 entries. Each entry carries its phase-2
+  // tasks (taskA = tight pass, taskB = deepening pass) and their state.
+  let active = [];
+  let best = null;
+  function entryKey(s) {
+    const lastM = s.p1.length ? s.p1[s.p1.length - 1] : -1;
+    return midKey(s.mid) + '|' + lastM;
+  }
+  function mergeCandidates(newCands) {
+    // Dedup by (entry state, last p1 move); keep the shortest d1 per key
+    // (same phase-2 tree, shorter prefix dominates), tie -> smaller h2.
+    const byKey = new Map();
+    for (const s of active) {
+      const k = entryKey(s);
+      const prev = byKey.get(k);
+      if (!prev || s.p1.length < prev.p1.length ||
+        (s.p1.length === prev.p1.length && s.h2 < prev.h2)) byKey.set(k, s);
+    }
+    for (const s of newCands) {
+      const k = entryKey(s);
+      const prev = byKey.get(k);
+      if (!prev || s.p1.length < prev.p1.length ||
+        (s.p1.length === prev.p1.length && s.h2 < prev.h2)) {
+        // A fresh candidate replaces a deduped entry only if the old one
+        // has no live task; a live task keeps its entry (never abandon
+        // paid phase-2 work by dropping its entry).
+        if (!prev || (!prev.taskA && !prev.taskB) || prev.doneA && prev.doneB) byKey.set(k, s);
+      }
+    }
+    const all = Array.from(byKey.values());
+    // Entries with a live (unfinished) task are never dropped.
+    const live = all.filter((s) => (s.taskA && !s.doneA) || (s.taskB && !s.doneB));
+    const rest = all.filter((s) => !live.includes(s));
+    rest.sort((a, b) => (a.total - b.total) || (a.p1.length - b.p1.length));
+    // 24 active tasks: 16 ranked by total, 8 diversity. Live tasks count
+    // against the 24 (they are already-paid work and take priority).
+    const slots = Math.max(0, 24 - live.length);
+    const rankedCount = Math.min(16, slots);
+    const rankedSet = rest.slice(0, rankedCount);
+    const divPool = rest.slice(rankedCount);
+    const frameCount = new Map();
+    const d1Set = new Set();
+    for (const s of [...live, ...rankedSet]) {
+      const k = s.ax * 2 + (s.inv ? 1 : 0);
+      frameCount.set(k, (frameCount.get(k) || 0) + 1);
+      d1Set.add(s.p1.length);
+    }
+    divPool.sort((a, b) => {
+      const ka = a.ax * 2 + (a.inv ? 1 : 0), kb = b.ax * 2 + (b.inv ? 1 : 0);
+      const fa = frameCount.get(ka) || 0, fb = frameCount.get(kb) || 0;
+      const da = d1Set.has(a.p1.length) ? 1 : 0, db = d1Set.has(b.p1.length) ? 1 : 0;
+      return (fa - fb) || (da - db) || (a.total - b.total);
+    });
+    const diversity = divPool.slice(0, Math.max(0, slots - rankedCount));
+    active = [...live, ...rankedSet, ...diversity];
+    active.sort((a, b) => (a.total - b.total) || (a.p1.length - b.p1.length));
+  }
+  function pushShort(s, p2) {
+    SHORT_POOL.push({ p1: s.p1.slice(), mid: cloneCube(s.mid), h2: s.h2, p2len: p2.length,
+      invFace: s.invFace, inv: s.inv, ax: s.ax });
+  }
+  function acceptFound(s, p2) {
+    pushShort(s, p2);
+    let total = s.p1.concat(p2);
+    total = mapPoolEntry(s, total);
+    if (!best || total.length < best.length) { best = total; LAST_POOL_WINNER = s; }
+  }
+  // One sweep of a phase over the active pool, in total order. phase is
+  // 'A' (tight, limit2 = min(best-1-d1, h2+3)) or 'B' (deepening,
+  // limit2 = min(best-1-d1, 18) for entries that can still improve).
+  // Each unfinished entry gets one V6_P2_BATCH slice (resumed, never
+  // re-run). Returns nodes used by this sweep.
+  function sweep(phase) {
+    const before = ctx.nodes;
+    for (const s of active) {
+      if (ctx.nodes >= ctx.limit) break;
+      if (best && best.length <= 15) break;
+      const doneKey = phase === 'A' ? 'doneA' : 'doneB';
+      const taskKey = phase === 'A' ? 'taskA' : 'taskB';
+      if (s[doneKey]) continue;
+      const curBest = best ? best.length : null;
+      let limit2;
+      if (phase === 'A') {
+        limit2 = (curBest !== null ? curBest - 1 : 30) - s.p1.length;
+        if (limit2 > s.h2 + 3) limit2 = s.h2 + 3;
+      } else {
+        // Deepening only for entries that can still beat the best; when
+        // nothing is found yet this is the loose pass for every entry.
+        if (curBest !== null && s.p1.length + s.h2 >= curBest) { s.doneB = true; continue; }
+        limit2 = (curBest !== null ? curBest - 1 : 30) - s.p1.length;
+      }
+      if (limit2 > 18) limit2 = 18;
+      if (limit2 < s.h2) { s[doneKey] = true; continue; }
+      if (!s[taskKey]) {
+        const lastM = s.p1[s.p1.length - 1];
+        s[taskKey] = phase2Task(s.mid, limit2, mt, pt,
+          lastM === undefined ? -1 : (lastM / 3) | 0, lastM === undefined ? 0 : lastM % 3);
+      }
+      const res = phase2Step(s[taskKey], ctx, V6_P2_BATCH);
+      if (process.env.V6_DIAG2) {
+        console.error(`V6SWEEP ${process.env.V6_CUBE || '?'} phase=${phase} ax=${s.ax} inv=${s.inv} d1=${s.p1.length} h2=${s.h2} total=${s.total} lim2=${limit2} status=${res.status} nodes=${res.nodes} ctxNodes=${ctx.nodes} best=${best ? best.length : 'null'}`);
+      }
+      if (res.status === 'found') {
+        acceptFound(s, res.path);
+        s[doneKey] = true;
+      } else if (res.status === 'exhausted') {
+        s[doneKey] = true;
+      }
+      // 'capped' -> parked; the task (stack + tt) is kept and resumed
+      // on the next sweep of this phase.
+    }
+    return ctx.nodes - before;
+  }
+  function allDone(phase) {
+    const k = phase === 'A' ? 'doneA' : 'doneB';
+    return active.every((s) => s[k]);
+  }
+  LAST_POOL_WINNER = null;
+  // Full phase-1 collection on the live frames, in quality order, with a
+  // Phase-A sweep after each frame's batch of candidates.
+  for (const i of order) {
+    if (ctx.nodes >= ctx.limit) break;
+    if (best && best.length <= 15) break;
+    const fr = frames[i];
+    SHORT_FRAME = { invFace: fr.invFace, inv: fr.inv, ax: fr.ax };
+    let paths;
+    if (V5_A2 && V5_BEAM_IMPL) {
+      const init = beamInitState(fr.c, pt);
+      if (init.tw === 0 && init.fl === 0 && init.sl === SLICE_SOLVED) {
+        paths = [[]];
+        FRAME_P1.set(fr.ax * 2 + (fr.inv ? 1 : 0), { paths, frontier: new Map() });
+      } else {
+        const r = phase1Beam(new Map([[0, [init]]]), 12, mt, pt, ctx, MAXP1, BEAM1);
+        paths = r.paths;
+        FRAME_P1.set(fr.ax * 2 + (fr.inv ? 1 : 0), { paths: r.paths, frontier: r.frontier });
+      }
+    } else {
+      paths = phase1Find(fr.c, 12, mt, pt, ctx, MAXP1, BEAM1);
+      FRAME_P1.set(fr.ax * 2 + (fr.inv ? 1 : 0), { paths, frontier: null });
+    }
+    const newCands = [];
+    for (const p1 of paths) newCands.push(scorePath(fr, p1));
+    if (newCands.length > 0) {
+      mergeCandidates(newCands);
+      sweep('A');
+    }
+  }
+  if (active.length === 0) return null;
+  // Phase-A completion: resume capped tight tasks until all resolve or
+  // the budget is spent.
+  let guard = 0;
+  while (!allDone('A') && ctx.nodes < ctx.limit && !(best && best.length <= 15) && guard++ < 100) {
+    if (sweep('A') === 0) break;
+  }
+  // Phase-B deepening: round-robin over entries that can still beat the
+  // best, at the loose depth, with resume.
+  guard = 0;
+  while (ctx.nodes < ctx.limit && !(best && best.length <= 15) && guard++ < 200) {
+    const used = sweep('B');
+    if (used === 0) break;
+    if (allDone('B')) break;
+  }
+  if (!best) return null;
+  // poolAxis: the axis of the active entry with the smallest (d1+h2).
+  // The second pass concentrates on the most promising axis; the
+  // winner's axis can mislead (403 i001: the winner is ax0 with a 23,
+  // but the best entry is ax1 with total 14, and only ax1's second pass
+  // + ID recovers the 20). When the winner and the best entry agree
+  // (the usual case) this changes nothing.
+  let poolAxis = LAST_POOL_WINNER ? LAST_POOL_WINNER.ax : -1;
+  let bestTotal = Infinity;
+  for (const s of active) {
+    if (s.total < bestTotal) { bestTotal = s.total; poolAxis = s.ax; }
+  }
+  return { moves: best, axis: LAST_POOL_WINNER ? LAST_POOL_WINNER.ax : -1, poolAxis };
+}
+
 // One axis, cube only, full budget: the concentrated second pass. The
 // quota split of solveCube can starve a hard cube (no attempt gets enough
 // nodes to find anything); this guarantees the best axis (or the default
@@ -1521,7 +1940,9 @@ function solveBaseCube(cube, mt, pt, useV5) {
   let bestAxis = -1;
   let first = null;
   if (useV5 && (V5_A1 || V5_A2)) {
-    first = solveCubeV5First(cube, mt, pt, NODES_PER_CUBE, AXIS_MODE);
+    first = V6_INTERLEAVE
+      ? solveCubeV6First(cube, mt, pt, NODES_PER_CUBE, AXIS_MODE)
+      : solveCubeV5First(cube, mt, pt, NODES_PER_CUBE, AXIS_MODE);
   } else {
     first = solveCube(cube, mt, pt, NODES_PER_CUBE, 2000, true);
   }
@@ -1534,15 +1955,20 @@ function solveBaseCube(cube, mt, pt, useV5) {
     // costing ~60% of the wall. The second pass still runs for unsolved
     // cubes and for first-pass answers of 23 or more.
     let second = null;
+    // Second-pass axis: the interleaved first pass returns poolAxis (the
+    // axis of the best (d1+h2) entry); use it when present, else the
+    // winner's axis (v5 behaviour). The resume record follows the same axis.
+    const secondAxis = (first && first.poolAxis !== undefined && first.poolAxis >= 0)
+      ? first.poolAxis : (first ? first.axis : 0);
     if (useV5 && V5_A2) {
       // A2 resume: the second pass expands the first pass's unexpanded
       // frontier tier (768 -> 1536 total) on the best axis instead of a
       // fresh wide beam.
-      const rec = FRAME_P1.get((first ? first.axis : 0) * 2);
+      const rec = FRAME_P1.get(secondAxis * 2);
       second = solveCubeAxis(cube, mt, pt, NODES_PER_CUBE * V5_SECOND_MULT, V5_RESUME ? 768 : 10000,
-        first ? first.axis : 0, V5_RESUME && rec && rec.frontier ? rec : null);
+        secondAxis, V5_RESUME && rec && rec.frontier ? rec : null);
     } else {
-      second = solveCubeAxis(cube, mt, pt, NODES_PER_CUBE * V5_SECOND_MULT, 10000, first ? first.axis : 0);
+      second = solveCubeAxis(cube, mt, pt, NODES_PER_CUBE * V5_SECOND_MULT, 10000, secondAxis);
     }
     if (second && (!best || second.length < best.length)) best = second;
   }
@@ -1642,12 +2068,14 @@ function main() {
     const outDir = OUTPUT_DIR + '/' + id;
     mkdirSync(outDir, { recursive: true });
     let moves = null;
+    V6_P1_EXPAND = 0;
     try {
       const facelet = readFileSync(inFile, 'utf8');
       moves = solveOne(facelet, mt, pt);
     } catch {
       moves = null;
     }
+    if (process.env.V6_DIAG === '1') console.error('V6DIAG ' + id + ' p1expand=' + V6_P1_EXPAND + ' moves=' + (moves ? moves.length : 'null'));
     writeFileSync(outDir + '/solution.txt', pathText(moves) + '\n', 'utf8');
   }
 }
@@ -1703,6 +2131,28 @@ function selfTest() {
       if (table[i] > max) max = table[i];
     }
     console.log('prune ' + name + ': size ' + table.length + ', max depth ' + max);
+  }
+  // v6 A4 joint table verification: build stats, solved value, and a FULL
+  // single-step consistency + admissibility check over all 1,082,565 states.
+  if (V6_A4 && pt.twistSliceP) {
+    const js = V6_A4_STATS;
+    console.log('joint twistSlice: size ' + pt.twistSliceP.length + ', unvisited ' + js.unvisited + ', maxDepth ' + js.maxDepth + ', buildMs ' + js.buildMs + ', reached ' + js.reached);
+    assert(pt.twistSliceP[494] === 0, 'joint solved value is 0');
+    assert(js.maxDepth < 255, 'joint maxDepth < 255, got ' + js.maxDepth);
+    let bad = 0;
+    for (let tw = 0; tw < 2187; tw++) {
+      for (let sl = 0; sl < 495; sl++) {
+        const v = pt.twistSliceP[tw * 495 + sl];
+        if (v === 255) continue;
+        if (v < Math.max(pt.twistP[tw], pt.sliceP[sl])) { bad++; continue; }
+        for (let m = 0; m < 18; m++) {
+          const nv = pt.twistSliceP[mt.twistM[tw * 18 + m] * 495 + mt.sliceM[sl * 18 + m]];
+          if (nv !== 255 && Math.abs(nv - v) > 1) bad++;
+        }
+      }
+    }
+    console.log('joint consistency violations: ' + bad);
+    assert(bad === 0, 'joint table single-step consistency + admissibility');
   }
   // Move tables agree with the cubie moves on the solved cube.
   for (let m = 0; m < 18; m++) {
@@ -1794,8 +2244,125 @@ function selfTest() {
   console.log('SELFTEST OK');
 }
 
+function taskVerify() {
+  // Round 6 step 2: verify the resumable phase-2 task against the recursive
+  // phase2Find. For each test (mid, limit2): the recursive version and the
+  // task version (stepped in small slices, exercising resume after every
+  // few nodes) must return the same path (or both null) and consume the
+  // same number of nodes. Also verifies the budget-hit case: when the
+  // shared ctx limit binds, the recursive version returns null with
+  // nodes == limit and the task ends 'capped' with the same node count.
+  const mt = buildMoveTables();
+  const pt = buildPruneTables(mt);
+  let seed = 1234567;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  const cubes = [];
+  for (let c = 0; c < 3; c++) {
+    const cube = solvedCube();
+    let lastFace = -1;
+    for (let i = 0; i < 20; i++) {
+      let m;
+      do { m = (rnd() * 18) | 0; } while (((m / 3) | 0) === lastFace);
+      lastFace = (m / 3) | 0;
+      applyMove(cube, m);
+    }
+    cubes.push(cube);
+  }
+  let tested = 0, found = 0, exhausted = 0, budgetHit = 0;
+  for (const cube of cubes) {
+    for (let ax = 0; ax < 3; ax++) {
+      for (const inv of [false, true]) {
+        const rc = conjugateCube(cube, ax);
+        const att = inv ? invertCube(rc) : rc;
+        const ctx1 = { nodes: 0, limit: 2000000 };
+        const init = beamInitState(att, pt);
+        const r = phase1Beam(new Map([[0, [init]]]), 12, mt, pt, ctx1, 4, 512);
+        for (const p1 of r.paths) {
+          const mid = cloneCube(att);
+          applyPath(mid, p1);
+          const h2 = Math.max(pt.cornP[cornPermCoord(mid.cp)], pt.edgeP[edge8Coord(mid.ep)],
+            pt.slicePermP[slicePermCoord(mid.ep)]);
+          const lastM = p1[p1.length - 1];
+          const bf = lastM === undefined ? -1 : (lastM / 3) | 0;
+          const bp = lastM === undefined ? 0 : lastM % 3;
+          for (const lim2 of [h2, h2 + 3, h2 + 4]) {
+            if (lim2 > 18) continue;
+            // Recursive reference.
+            const ctxR = { nodes: 0, limit: 200000 };
+            const ref = phase2Find(mid, lim2, mt, pt, ctxR, bf, bp);
+            const refNodes = ctxR.nodes;
+            // Task version, sliced (resume exercised). Small slice for
+            // small searches, larger slice for big ones.
+            const slice = refNodes < 5000 ? 1 : 997;
+            const ctxT = { nodes: 0, limit: 200000 };
+            const task = phase2Task(mid, lim2, mt, pt, bf, bp);
+            let res = null;
+            let guard = 0;
+            while (guard++ < 1000000) {
+              res = phase2Step(task, ctxT, slice);
+              if (res.status !== 'capped') break;
+              if (ctxT.nodes >= ctxT.limit) break;
+            }
+            if (res.status === 'capped' && ctxT.nodes < ctxT.limit) {
+              throw new Error('task-verify: task stuck capped with budget left');
+            }
+            const taskPath = res.status === 'found' ? res.path : null;
+            const refKey = ref === null ? 'null' : ref.join(',');
+            const taskKey = taskPath === null ? 'null' : taskPath.join(',');
+            if (refKey !== taskKey) {
+              throw new Error(`task-verify: path mismatch lim2=${lim2} h2=${h2} ref=${refKey} task=${taskKey}`);
+            }
+            if (ctxT.nodes !== refNodes) {
+              throw new Error(`task-verify: node mismatch lim2=${lim2} h2=${h2} ref=${refNodes} task=${ctxT.nodes}`);
+            }
+            tested++;
+            if (ref !== null) found++;
+            else if (refNodes < 200000) exhausted++;
+            else budgetHit++;
+          }
+        }
+      }
+    }
+  }
+  // Budget-hit case: tiny ctx limit forces the recursive version to stop
+  // mid-search; the task must consume exactly the same nodes and end capped.
+  {
+    const cube = cubes[0];
+    const att = conjugateCube(cube, 0);
+    const ctx1 = { nodes: 0, limit: 2000000 };
+    const init = beamInitState(att, pt);
+    const r = phase1Beam(new Map([[0, [init]]]), 12, mt, pt, ctx1, 4, 512);
+    const p1 = r.paths[0];
+    const mid = cloneCube(att);
+    applyPath(mid, p1);
+    const h2 = Math.max(pt.cornP[cornPermCoord(mid.cp)], pt.edgeP[edge8Coord(mid.ep)],
+      pt.slicePermP[slicePermCoord(mid.ep)]);
+    const ctxR = { nodes: 0, limit: 1000 };
+    const ref = phase2Find(mid, Math.min(18, h2 + 4), mt, pt, ctxR, -1, 0);
+    const ctxT = { nodes: 0, limit: 1000 };
+    const task = phase2Task(mid, Math.min(18, h2 + 4), mt, pt, -1, 0);
+    let res = null;
+    let guard = 0;
+    while (guard++ < 10000) {
+      res = phase2Step(task, ctxT, 997);
+      if (res.status !== 'capped') break;
+    }
+    if (ref !== null || ctxR.nodes !== 1000) {
+      throw new Error('task-verify: budget-hit reference unexpected ref=' + (ref && ref.length) + ' nodes=' + ctxR.nodes);
+    }
+    if (res.status !== 'capped' || ctxT.nodes !== 1000) {
+      throw new Error('task-verify: budget-hit task mismatch status=' + res.status + ' nodes=' + ctxT.nodes);
+    }
+    budgetHit++;
+    tested++;
+  }
+  console.log(`TASK-VERIFY OK tested=${tested} found=${found} exhausted=${exhausted} budgetHit=${budgetHit}`);
+}
+
 if (process.argv.includes('--selftest')) {
   selfTest();
+} else if (process.argv.includes('--task-verify')) {
+  taskVerify();
 } else {
   main();
 }
